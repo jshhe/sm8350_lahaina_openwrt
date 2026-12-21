@@ -100,178 +100,6 @@ host_has_lan() {
     return 1
 }
 
-# Return 0 if xhci buses 2/3 have any enumerated non-hub USB device.
-# Ignore Linux root hubs (1d6b) and hub class devices (bDeviceClass=09) so an
-# empty dock hub cannot mask a missing/unenumerated USB NIC.
-usb_host_has_devices() {
-    for d in /sys/bus/usb/devices/2-[1-9]* /sys/bus/usb/devices/3-[1-9]*; do
-        [ -f "$d/idVendor" ] || continue
-        vid=$(cat "$d/idVendor" 2>/dev/null)
-        cls=$(cat "$d/bDeviceClass" 2>/dev/null)
-        [ "$vid" = "1d6b" ] && continue
-        [ "$cls" = "09" ] && continue
-        return 0
-    done
-    return 1
-}
-
-# Return 0 if xhci bus 3 (USB 3.0 SuperSpeed) has an enumerated non-hub USB device.
-usb_host_has_usb3() {
-    for d in /sys/bus/usb/devices/3-[1-9]*; do
-        [ -f "$d/idVendor" ] || continue
-        vid=$(cat "$d/idVendor" 2>/dev/null)
-        cls=$(cat "$d/bDeviceClass" 2>/dev/null)
-        [ "$vid" = "1d6b" ] && continue
-        [ "$cls" = "09" ] && continue
-        return 0
-    done
-    return 1
-}
-
-USB_PROBE_SKIP=0
-USB_LAST_SIG=""
-
-# Recover USB host mode (preferring USB 3.0 SuperSpeed 5 Gbps via lane A/B
-# orientation override) when a powered Type-C hub/dock is attached.
-# Never touches mode=peripheral (wired PC USB cable).
-ensure_usb_host_mode() {
-    probe_phase="${1:-watchdog}"
-    host_has_lan && return 0
-    mode_f="/sys/devices/platform/soc/a600000.ssusb/mode"
-    orient_f="/sys/devices/platform/soc/a600000.ssusb/orientation"
-    otg_sw="/sys/class/oplus_chg/usb/otg_switch"
-    otg_on="/sys/class/oplus_chg/usb/otg_online"
-    role_f="/sys/class/typec/port0/data_role"
-    usb_type_f="/sys/class/power_supply/usb/type"
-    warp_dis_f="/sys/module/oplus_chg/parameters/disable_warp_probe"
-    mmi_f="/sys/class/oplus_chg/battery/mmi_charging_enable"
-    cap_f="/sys/class/oplus_chg/battery/capacity"
-
-    [ -r "$mode_f" ] || return 0
-    mode=$(cat "$mode_f" 2>/dev/null)
-    case "$mode" in
-        none) ;;
-        host)
-            usb_host_has_devices && return 0
-            ;;
-        *)
-            USB_PROBE_SKIP=0
-            return 0
-            ;;
-    esac
-
-    if [ -w "$otg_sw" ] && [ "$(cat "$otg_sw" 2>/dev/null)" != "1" ]; then
-        echo 1 > "$otg_sw" 2>/dev/null
-        # Wait briefly for oplus_chg workqueue to settle otg_online after 0->1 toggle.
-        online=$(cat "$otg_on" 2>/dev/null)
-        case "$online" in
-            ''|0) sleep 1 ;;
-        esac
-    fi
-
-    online=$(cat "$otg_on" 2>/dev/null)
-    role=$(cat "$role_f" 2>/dev/null)
-    utype=$(cat "$usb_type_f" 2>/dev/null)
-    sig="${online}:${role}:${utype}"
-    if [ "$sig" != "$USB_LAST_SIG" ]; then
-        USB_LAST_SIG="$sig"
-        USB_PROBE_SKIP=0
-    fi
-    case "$online" in
-        ''|0) return 0 ;;
-    esac
-    trigger=0
-    case "$role" in
-        *'[host]'*) trigger=1 ;;
-    esac
-    [ "$utype" = "USB_DCP" ] && trigger=1
-    [ "$trigger" = "1" ] || return 0
-
-    if [ "$USB_PROBE_SKIP" -gt 0 ]; then
-        USB_PROBE_SKIP=$((USB_PROBE_SKIP - 1))
-        return 0
-    fi
-
-    log "Type-C dock detected (mode=$mode, otg_online=$online, role=$role, usb_type=$utype); recovering USB 3.0 host mode"
-    old_mmi=$(cat "$mmi_f" 2>/dev/null)
-    warp_dis=$(cat "$warp_dis_f" 2>/dev/null)
-    if [ "$warp_dis" != "Y" ] && [ "$old_mmi" = "1" ] && [ -w "$mmi_f" ]; then
-        echo 0 > "$mmi_f" 2>/dev/null
-        sleep 1
-    fi
-
-    found_lan=0
-    usb2_fallback_orient=""
-    orient_cache="/data/openwrt/run/usb3_orient"
-    cached_o=$(cat "$orient_cache" 2>/dev/null)
-    case "$cached_o" in
-        B) try_list="B A" ;;
-        *) try_list="A B" ;;
-    esac
-    cur_m="$mode"
-    for try_o in $try_list; do
-        found_lan=0
-        if [ "$cur_m" != "none" ]; then
-            echo none > "$mode_f" 2>/dev/null
-            sleep 2
-        fi
-        [ -w "$orient_f" ] && echo "$try_o" > "$orient_f" 2>/dev/null
-        echo 1 > "$otg_sw" 2>/dev/null
-        echo host > "$mode_f" 2>/dev/null || break
-        cur_m="host"
-        k=0
-        while [ $k -lt 5 ]; do
-            if host_has_lan; then
-                found_lan=1
-                if usb_host_has_usb3; then
-                    echo "$try_o" > "$orient_cache" 2>/dev/null
-                    log "USB 3.0 SuperSpeed active (orientation=$try_o)"
-                    break 2
-                fi
-                usb2_fallback_orient="$try_o"
-                break
-            fi
-            sleep 1
-            k=$((k+1))
-        done
-    done
-
-    if [ "$found_lan" != "1" ] && [ -n "$usb2_fallback_orient" ]; then
-        log "alternate lane failed; restoring USB 2.0 fallback (orientation=$usb2_fallback_orient)"
-        echo none > "$mode_f" 2>/dev/null
-        sleep 2
-        [ -w "$orient_f" ] && echo "$usb2_fallback_orient" > "$orient_f" 2>/dev/null
-        echo 1 > "$otg_sw" 2>/dev/null
-        if echo host > "$mode_f" 2>/dev/null; then
-            k=0
-            while [ $k -lt 5 ]; do
-                if host_has_lan; then
-                    found_lan=1
-                    break
-                fi
-                sleep 1
-                k=$((k+1))
-            done
-        fi
-    fi
-
-    if [ "$found_lan" != "1" ]; then
-        # Plain charger without USB hub/NIC: restore idle state.
-        # Only use the 5-min (60 * 5s) backoff in steady-state watchdog, not during boot.
-        echo none > "$mode_f" 2>/dev/null
-        [ -w "$orient_f" ] && echo none > "$orient_f" 2>/dev/null
-        if [ "$probe_phase" = "boot" ]; then
-            USB_PROBE_SKIP=3
-        else
-            USB_PROBE_SKIP=60
-        fi
-    fi
-    if [ "$warp_dis" != "Y" ] && [ "$old_mmi" = "1" ]; then
-        soc=$(cat "$cap_f" 2>/dev/null)
-        [ -n "$soc" ] && [ "$soc" -le 50 ] 2>/dev/null && echo 1 > "$mmi_f" 2>/dev/null
-    fi
-}
-
 # Hot-attach a newly enumerated host USB LAN NIC directly into the running
 # OpenWrt container netns (~3-4s, avoids restarting procd or dropping 10.200.1.2).
 attach_lan_inplace() {
@@ -449,11 +277,8 @@ else
     log "WAN interface: ${IF:-none}"
 
     # Wait for the USB LAN NIC so the container gets its LAN port on first start.
-    ensure_usb_host_mode boot
     i=0
     while ! host_has_lan && [ $i -lt 15 ]; do
-        ensure_usb_host_mode boot
-        host_has_lan && break
         sleep 2
         i=$((i+1))
     done
@@ -468,10 +293,6 @@ else
 
     ensure_wan
 fi
-
-# Clear any boot-phase USB probe backoff before entering the steady-state watchdog.
-USB_PROBE_SKIP=0
-USB_LAST_SIG=""
 
 # Watchdog: fast 5s liveness + USB LAN hot-attach loop; heavier WAN/fw/power
 # checks run every 6th tick (30s) to keep CPU/battery overhead minimal.
@@ -493,7 +314,6 @@ while true; do
         log "04 exit=$?"
         ensure_wan
     elif ! container_has_lan; then
-        ensure_usb_host_mode
         if host_has_lan; then
             log "USB LAN NIC appeared; hot-attaching in-place"
             if attach_lan_inplace; then
