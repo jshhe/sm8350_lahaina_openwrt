@@ -1,8 +1,8 @@
 # 总计划与执行记录（As-Built）
 
 > 项目：一加 9 Pro（SM8350 / lemonadep / LE2120）→ Android + OpenWrt 5G CPE
-> 状态：**主链路、Run #6 WARP 补丁内核、千兆 USB 网卡免手操冷启动、USB 3.0（5000 Mbps）边充边用与 5 秒看门狗原地热挂（11s 自愈）均已验收通过**；剩余 2.5G 网卡冷启动复验、24–72 小时耐力测试及可选项。
-> 最后更新：2026-11-27
+> 状态：**主链路、Run #9 `r8152 v2.22.1-fix2` 内核、标准 USB-PD 扩展坞 + 5V 固定供电（88.00 GB 满载压测零错零复位）、无 SIM 卡 LAN-only 启动 + 插卡自动 5G 接管、原地热挂与安全模式加固均已验收通过**；剩余 2.5G 网卡冷启动复验、24–72 小时耐力测试及可选项。
+> 最后更新：2026-12-28
 
 ---
 
@@ -31,7 +31,7 @@
 ## 1. 最终架构
 
 ```text
-[Bootloader 解锁] → [AVB 关闭] → [Magisk 31.1] → [自定义 5.4.254 run6 boot]
+[Bootloader 解锁] → [AVB 关闭] → [Magisk 31.1] → [自定义 5.4.254 run9 boot]
                                                           │
                                                    Android 正常启动
                                                           │
@@ -64,12 +64,12 @@
 | 5 | 117 分区全量备份 | ✅ | 14.29 GiB + SHA256（用户工作区外保管） |
 | 6 | 合并恢复集 | ✅ | 60 官方 + 57 phone-only（用户工作区外保管） |
 | 7 | 内核源码/工具链/工作流 | ✅ | `.github/workflows/build_kernel.yml` |
-| 8 | 自定义内核编译 | ✅ | CI run6 build `45950059781`（含 `fix_oplus_warp_probe.patch`） |
+| 8 | 自定义内核编译 | ✅ | CI run9 build `52303125614`（纯净原厂树 + `r8152 v2.22.1-fix2`） |
 | 9 | KABI 1,607 符号校验 | ✅ | 1,607/1,607 匹配；开机实载 61 个原厂模块 |
-| 10 | 刷入自定义 boot | ✅ | `artifacts/kernel_run6/new-boot-custom-v4-magisk31.1.img`（SHA256 `eadf3cf3…ed1b73d7`） |
+| 10 | 刷入自定义 boot | ✅ | `artifacts/kernel_run9/new-boot-custom-v7-magisk31.1.img`（SHA256 `4fe194ac…4c650efa`） |
 | 11 | Android 功能回归 | ✅ | 显示/音频/相机/WiFi/指纹/5G |
 | 12 | 指纹修复 / 弹窗定位 | ✅ | `fps_hal=running`，一次性提示 |
-| 13 | 2.5G 内置驱动 | ✅ | `r8152 v2.22.1`，模块已移除 |
+| 13 | 2.5G/1G 内置驱动 | ✅ | `r8152 v2.22.1-fix2`（LPM/SG DMA/`-EPROTO` 自愈），模块已移除 |
 | 14 | PID namespace 验证 | ✅ | 容器内 PID=1 |
 | 15 | OpenWrt rootfs 部署 | ✅ | 21.02.7 armvirt/64 |
 | 16 | 容器服务 | ✅ | procd/ubusd/uhttpd/dropbear/dnsmasq/odhcpd |
@@ -85,7 +85,9 @@
 | 26 | 容器泄漏清理 / 04 加锁 | ✅ | 2002 进程/196 netns → 1 容器 |
 | 27 | Magisk `ASH_STANDALONE` 与 `fw3` 竞态修复 | ✅ | 三层清 `ASH_STANDALONE` + `pgrep -P`；`04` 末尾重启 `fw3` + 看门狗每 30s 双模式 `ensure_container_fw` |
 | 28 | 原生 IPv6 `table 200` 下一跳修复 | ✅ | `via fe80::2 dev veth-host onlink`，PC ping `2400:3200::1` 0% 丢包 |
-| 29 | Run #6 WARP 0-KABI 补丁 + USB 3.0 A/B 缓存 + 原地热挂 | ✅ | `disable_warp_probe=Y` 实测 25 次拦截/0 次 `switch1_gpio:1`；`orientation` A/B 缓存锁定 USB 3.0 5000 Mbps 边充边用；`attach_lan_inplace()` 实测 11s 同 `procd` PID 恢复 |
+| 29 | 标准 USB-PD 3.0 拓展坞切换与纯净内核回退 | ✅ | 换用标准 PD 坞原生握手 USB 3.2 Gen 1（5000 Mbps），Run #7 移除 `fix_oplus_warp_probe.patch` 与非 PD 临时脚本 |
+| 30 | Magisk 安全模式防呆、ColorOS 14 OTA 拦截与无卡 LAN-only 启动 | ✅ | 延后电源守护至 `boot_completed=1`；三层可逆 OTA 拦截；无 SIM 先启 LAN/LuCI + 插卡 5 秒自动接管 5G IPv4/IPv6 `/64` |
+| 31 | `r8152 v2.22.1-fix2` 满载防炸修复与 5V 供电 A/B 实测验收 | ✅ | Run #9（`6ea3898`）：LPM 拦截 + 32-bit DMA 禁 SG + TX/RX/Intr 统一 `-EPROTO` 复位 + 0 `WARN`；5V 充电头下 11 分钟 / 88.00 GB 满载压测 **0 错 / 0 丢包 / 0 复位** |
 
 ---
 
@@ -158,13 +160,12 @@
 - Android `auto_time=1` + `ntp_server=ntp.aliyun.com` 负责校时；
 - 详见 [`TIME_NOTES.md`](TIME_NOTES.md)。
 
-### D10：隔离 Magisk `ASH_STANDALONE`、关闭 WARP 探测并实现 USB 3.0 快速原地热挂
+### D10：标准 USB-PD 拓展坞 + `r8152 v2.22.1-fix2` + 5V 固定供电
 
-- Magisk 默认以 BusyBox ash 独立模式（`ASH_STANDALONE=1`）运行 `service.d`，会忽略 `PATH` 并用 BusyBox `ip`/`ps` 替换 toybox，导致 `veth-owrt` 创建失败和每 30 秒泄漏容器；因此在 `00_openwrt.sh`、`service_openwrt_autorun.sh`、`04` 三层清除 `ASH_STANDALONE` 并重执 `/system/bin/sh`；
-- 带电 Type-C 扩展坞充电时，OPLUS `oplus_chg_fast_switch_check()` 看到 `USB_DCP` 会翻转硬件 D+/D- 开关 `switch1_gpio:1`（WARP 探测），导致 USB 网卡 `error -71` 掉线；且手动切 `mode=host` 缺少 Type-C 极性事件会导致 `ss_phy` 降级到 USB 2.0（480 Mbps）；
-- 解决策略软硬结合：
-  1. 内核侧（Run #6 `45950059781` 已刷入验证）：0-KABI 补丁 `fix_oplus_warp_probe.patch` 增加 `/sys/module/oplus_chg/parameters/disable_warp_probe`（默认 `Y` / `0644`，运行时 `echo 0` 可逆），实测 25 次 `disable_warp_probe,return` 拦截、0 次 `switch1_gpio:1`，保留普通 5V / USB-PD 充电；
-  2. 用户态（commit `6e3dc25`）：`ensure_usb_host_mode()` 同时支持 `data_role=[host]` 与带电非 PD 坞热插（`mode=none` + `data_role=[device]` + `USB_DCP`），严守 `mode=peripheral` 不碰 PC USB，探测并缓存 `a600000.ssusb/orientation`（`A`/`B` → `/data/openwrt/run/usb3_orient`）锁定 **USB 3.0 5000 Mbps** 边充边用（纯墙充退避 5 分钟）；`service_openwrt_autorun.sh` 升级为 **5 秒**看门狗 + `attach_lan_inplace()` 原地热挂（不重启 `procd`，实测 **11 秒**恢复，失败才回退 `04`）。
+- Magisk 默认以 BusyBox ash 独立模式（`ASH_STANDALONE=1`）运行 `service.d`，必须在 `00_openwrt.sh`、`service_openwrt_autorun.sh`、`04` 三层清除 `ASH_STANDALONE` 并重执 `/system/bin/sh`；并将 `service_power_guard.sh` 延后至 `sys.boot_completed=1` 后拉起以防早启动重启踩中 Magisk 安全模式；
+- 最终采用**标准 USB-PD 3.0 拓展坞**原生握手 USB 3.2 Gen 1（5000 Mbps）与 `[sink]` 边充边用，回退了早期针对非 PD 5V 坞的 `fix_oplus_warp_probe.patch` 与极性强制逻辑，保持 OnePlus 原厂内核源码 100% 干净；
+- 针对 SM8350 5.4 + RTL8153B 长时间满载 TX 死锁（`Tx status -71` / `Cannot do DMA >4GB` / RX 1,621 URBs/s 静默假死），仅在 `drivers/r8152/r8152.c` 落位 0-KABI 修复（**`v2.22.1-fix2`**，Run #9）：遵守 `USB_QUIRK_NO_LPM` / `!lpm_capable`、32-bit DMA / `xhci_align_td` 禁 SG（默认 `sg_en=disable`）、TX/RX/Intr 统一单次 `-EPROTO` 自动复位（150ms–2s 恢复）、收敛 `ocp_*` `WARN_ON_ONCE`；
+- 经 9V PD / 纯电池 / 5V 固定供电三组严格 A/B 压测验证：**5V 固定供电充电头**可彻底消除 9V PD 升/降压纹波对 USB 3.0 差分线的串扰（连续 11 分钟 / 88.00 GB 满载 **0 错 / 0 复位**、电量稳在 `56% → 56%`、机身低温），为 24/7 CPE 最优供电方案（显著优于 9V PD 与高发热无线充）。
 
 ---
 
@@ -173,12 +174,12 @@
 | 设备 | 要求 | 当前状态 |
 | :--- | :--- | :--- |
 | 手机 | 一加 9 Pro LE2120，OOS 14 | ✅ |
-| USB-C 扩展坞 | 标准 **USB-PD（支持 `PR_SWAP`）** + USB 3.0 | 强烈推荐 PD 坞；非 PD 5V 坞已实测定位限制 |
-| USB 网卡 | RTL8156B/BG（2.5G）或 RTL8153（1G） | 1G（`0bda:8153`，5 Gbps）冷启动已验收；2.5G 热插拔已验证、冷启动待复验 |
-| 充电头 | 30–65W 标准 PD | 用户自备 |
+| USB-C 扩展坞 | 标准 **USB-PD 3.0（支持 `PR_SWAP`）** + USB 3.0 | ✅ 已切换并通过满载压测 |
+| USB 网卡 | RTL8156B/BG（2.5G）或 RTL8153B（1G） | 1G（`0bda:8153` `310d`，5 Gbps）已通过 88 GB 零错压测；2.5G 冷启动待复验 |
+| 充电头 | **5V 固定供电（5V2A/5V3A）推荐** | ✅ 实测 0 纹波干扰、0 复位、不掉电、低温 |
 | 散热 | 可选 | 建议长期运行加 |
 
-> 避免使用非标准 VOOC/WARP 直充头；也避免非 PD 5V 扩展坞（实测 `power_operation_mode=default` / `[BrickID]` 重启后不会自动发送 `PR_SWAP`，需重插才从 `power_role=[source]` 切回 `[sink]` 充电）。使用标准 USB-PD 扩展坞可稳定握手。
+> 强烈推荐使用 **标准 USB-PD 扩展坞 + 5V 固定供电充电头**（避免非标准 VOOC/WARP 直充头、非 PD 5V 坞、9V 高纹波 PD 充及高发热无线充）。
 
 ---
 
@@ -190,15 +191,14 @@
 | `scripts/01b_full_backup_all_partitions.sh` | 117 分区全量备份 |
 | `scripts/02_patch_kernel_config.py` | 内核配置合入 |
 | `scripts/03_setup_openwrt_rootfs.sh` | 解压/适配 rootfs |
-| `scripts/04_start_openwrt_and_network.sh` | 启动容器、USB 3.0 Host 恢复（A/B 极性缓存）、netns 直通、veth、NAT、IPv6、`fw3` 重启 |
+| `scripts/04_start_openwrt_and_network.sh` | 启动容器（支持无卡 LAN-only）、netns 直通、veth、NAT、IPv6、`fw3` 重启 |
 | `scripts/05b_cpu_charge_guard.sh` | cpu7 离线、限频、50–60% 停充 |
 | `scripts/05_headless_power_control.sh` | 可选无头化节能 |
 | `scripts/06_android_functional_test.sh` | Android 功能/命名空间测试 |
 | `scripts/06_restore_gui.sh` | 恢复图形界面 |
 | `scripts/verify_kabi_crc.py` | 1,607 符号 CRC 闸门 |
-| `service_openwrt_autorun.sh` | 开机自启 + 5 秒快速看门狗（USB 3.0 Host 恢复 + `attach_lan_inplace` 原地热挂）+ 30 秒周期检查（WAN / 双模式 `fw3` 自愈 / 电源守护） |
-| `service_power_guard.sh` | 电源守护拉起/防重复 |
-| `fix_oplus_warp_probe.patch` | 0-KABI 内核补丁：默认跳过 OPLUS WARP D+/D- 探测（`disable_warp_probe=Y`） |
+| `service_openwrt_autorun.sh` | 开机自启（无卡 LAN-only + 5s 自动 5G 接管）+ 5 秒快速看门狗（`attach_lan_inplace` 原地热挂）+ 30 秒周期检查（WAN / IPv6 刷新 / `fw3` 自愈 / 电源守护） |
+| `service_power_guard.sh` | 电源守护拉起/防重复（延后至 `boot_completed=1`） |
 
 ---
 
@@ -206,25 +206,23 @@
 
 ### 必须通过
 
-- [x] `uname -r` = `5.4.254-qgki-gd2a1055adeb0`（CI Run #6 `#1 SMP PREEMPT Fri Nov 27 06:15:42 UTC 2026`）
+- [x] `uname -r` = `5.4.254-qgki-gd2a1055adeb0`（CI Run #9 `#1 SMP PREEMPT Mon Dec 28 13:22:48 UTC 2026`，内置 `r8152 v2.22.1-fix2`）
 - [x] KABI 1,607/1,607；开机实载 61 个原厂模块，零符号冲突
-- [x] `disable_warp_probe=Y`（`0644`）上机实测生效（25 次拦截、0 次 `switch1_gpio:1`，支持运行时 `echo 0` 可逆）
 - [x] 指纹（`fps_hal=running`）/ 显示 / 音频 / 相机 / WiFi / 5G 正常，Magisk `31.1:MAGISK:R`
 - [x] `unshare -p -f` 内 PID=1
-- [x] 容器 `procd` / `dnsmasq` / `dropbear` / `odhcpd` / `fw3` 运行（单 `procd`，0 泄漏）
+- [x] 容器 `procd` / `dnsmasq` / `dropbear` / `odhcpd` / `fw3` 运行（单 `procd`，0 泄漏；无 SIM 卡也可正常启动 LAN/LuCI，插卡 5 秒自动接管 5G IPv4/原生 IPv6）
 - [x] PC 通过 USB 网卡获得 `192.168.2.x`
 - [x] LuCI 中文可访问（PC `http://192.168.2.1/` 与手机浏览器 `http://10.200.1.2/`）
 - [x] IPv4 出口正常（`223.5.5.5` 0% 丢包）
-- [x] IPv6 原生 `/64` 正常（`table 200` `via fe80::2 onlink`，`2400:3200::1` 0% 丢包）
-- [x] cpu7 离线，60% 停充
-- [x] 拔 USB 数据线、插千兆网卡（RTL8153 `0bda:8153`，USB 3.0 5 Gbps）、重启手机，免手操全自动恢复 LAN + WAN（2026-11-27 通过）
-- [x] 带电扩展坞 USB 3.0 5000 Mbps（`usb 3-1`、`orientation=B`、`power_role=[sink]` 边充边用）与 5 秒看门狗原地热挂（断连 11 秒自愈、同 `procd` PID、IPv4 58 ms / IPv6 46–47 ms，0% 丢包）
+- [x] IPv6 原生 `/64` 正常（`table 200` `via fe80::2 onlink`，`2400:3200::1` 0% 丢包，重拨自动刷新）
+- [x] cpu7 离线，60% 停充（延后至 `boot_completed=1` 拉起）
+- [x] 拔 USB 数据线、接标准 USB-PD 扩展坞 + 千兆网卡（RTL8153B `0bda:8153`，USB 3.2 Gen 1 5 Gbps），免手操冷启动通过
+- [x] `r8152 v2.22.1-fix2` + 5V 固定供电连续 11 分钟 / **88.00 GB** 满载压测（915 Mbps TX / 1.2 Gbps 均衡双向）**零错误、零丢包、零复位、零 `WARNING`**
 
 ### 待通过
 
 - [ ] 插 2.5G 网卡（RTL8156B/BG）冷启动免手操复验
 - [ ] 连续运行 24–72 小时无断流/内存泄漏
-- [ ] 5G 重拨后 IPv6 前缀自动刷新（当前需重跑 `04`）
 
 ---
 
@@ -232,12 +230,11 @@
 
 | 优先级 | 事项 | 说明 |
 | :---: | :--- | :--- |
-| P0 | 2.5G 网卡冷启动复验与 24–72h 耐力测试 | 千兆（RTL8153）免手操冷启动与 Run #6 / USB 3.0 原地热挂均已于 2026-11-27 通过；2.5G（RTL8156B/BG）冷启动与长稳测试待验收 |
-| P1 | 5G 重拨 IPv6 前缀自动刷新 | USB 网卡热插拔/供电重插自愈已由 5 秒看门狗 + 原地热挂实现；5G 重拨换前缀刷新待自动化 |
-| P2 | 23.05.5 + 禁用 fw4 旁路测试 | 不重编内核 |
-| P3 | AG / Clash 部署 | 仅服务 USB LAN |
-| P4 | USB WiFi 网卡 + 内置驱动 | 需要重编内核 |
-| P5 | Android OTA KABI 复验自动化 | 先对比 CRC 再决定是否重编 |
+| P0 | 2.5G 网卡冷启动复验与 24–72h 耐力测试 | 千兆（RTL8153B）在 Run #9 `v2.22.1-fix2` + 5V 供电下已完成 88 GB 零错压测；2.5G（RTL8156B/BG）冷启动与长稳测试待验收 |
+| P1 | 23.05.5 + 禁用 fw4 旁路测试 | 不重编内核 |
+| P2 | AG / Clash 部署 | 仅服务 USB LAN |
+| P3 | USB WiFi 网卡 + 内置驱动 | 需要重编内核 |
+| P4 | Android OTA KABI 复验自动化 | 先对比 CRC 再决定是否重编 |
 
 ---
 

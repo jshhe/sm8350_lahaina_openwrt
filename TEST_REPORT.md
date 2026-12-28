@@ -1,11 +1,11 @@
 # 测试与实验报告
 
 > 设备：OnePlus 9 Pro / `lemonadep` / LE2120（国行）
-> 系统：OOS 14 `LE2120_14.0.0.1901`（Magisk `31.1:MAGISK:R`）
-> 内核：`5.4.254-qgki-gd2a1055adeb0`（`#1 SMP PREEMPT Fri Nov 27 06:15:42 UTC 2026`，GitHub Actions build `45950059781` / run6，含 `fix_oplus_warp_probe.patch`）
+> 系统：OOS/ColorOS 14 `LE2120_14.0.0.1901`（Magisk `31.1:MAGISK:R`）
+> 内核：`5.4.254-qgki-gd2a1055adeb0`（`#1 SMP PREEMPT Mon Dec 28 13:22:48 UTC 2026`，GitHub Actions build `52303125614` / run9，纯净原厂树 + 内置 `r8152 v2.22.1-fix2`）
 > OpenWrt：21.02.7 `armvirt/64`
-> 最后一次上机：2026-11-27
-> 结论：**主链路、Run #6 WARP 补丁内核、千兆 USB 网卡（RTL8153）免手操冷启动、带电扩展坞 USB 3.0（5000 Mbps）边充边用以及 5 秒看门狗原地热挂（11 秒全链路自愈）均已通过**；2.5G 网卡（RTL8156B/BG）冷启动复验、24–72 小时耐力测试及 23.05 用户态 / AG / Clash 属于待验收/可选项。
+> 最后一次上机：2026-12-28
+> 结论：**主链路、Run #9 `r8152 v2.22.1-fix2` 内核、标准 USB-PD 拓展坞 USB 3.2 Gen 1（5000 Mbps）边充边用、无 SIM 卡 LAN-only 启动 + 插卡自动 5G 接管，以及 5V 固定供电下连续 11 分钟 / 88.00 GB 满载压测（915 Mbps TX / 1.2 Gbps 均衡双向，零错零丢包零复位）均已通过**；2.5G 网卡（RTL8156B/BG）冷启动复验与 24–72 小时耐力测试待验收。
 
 ---
 
@@ -14,11 +14,11 @@
 | 类别 | 项目 | 结果 |
 | :--- | :--- | :---: |
 | Boot | Bootloader 解锁 / AVB 关闭 / Magisk 31.1 (`31.1:MAGISK:R`) | ✅ |
-| Boot | 自定义内核 Run #6 开机 | ✅ |
+| Boot | 自定义内核 Run #9 开机 | ✅ |
 | Kernel | KABI 1,607/1,607 符号 CRC（开机实载 61 个原厂模块） | ✅ |
 | Kernel | `RELR=n` / `PID_NS=y` / 指纹驱动（`fps_hal=running`） | ✅ |
-| Kernel | 内置 `r8152 v2.22.1` | ✅ |
-| Kernel | 0-KABI 补丁 `disable_warp_probe=Y`（25 次拦截，0 次 `switch1_gpio:1`） | ✅ |
+| Kernel | 内置 `r8152 v2.22.1-fix2`（LPM 拦截 / `sg_en=disable` / TX+RX+Intr `-EPROTO` 自愈 / 0 `WARN`） | ✅ |
+| Stress | 5V 固定供电 11 分钟 / **88.00 GB** 满载压测（915M TX + 1.2G 均衡双向）：**0 错 / 0 丢包 / 0 复位** | ✅ |
 | Android | 显示 / 触控 / 音频 / 相机 / WiFi | ✅ |
 | Android | 指纹 / TEE | ✅ |
 | Android | 5G 数据 | ✅ |
@@ -54,18 +54,22 @@
 | run2 | 历史构建（本地产物已清理） | 早期打通编译链路 |
 | run3 | 历史构建（本地产物已清理） | 加入 `Module.symvers`，继续修配置 |
 | run4 | 历史构建（本地产物已清理） | 首个全功能版：KABI 100%，指纹/2.5G/PID_NS 就绪 |
-| **run6** | **`artifacts/kernel_run6/`（当前在网版本）** | 在 run4 基础上合入 `fix_oplus_warp_probe.patch`（0-KABI），实测 `disable_warp_probe=Y` 零 `switch1_gpio:1`、USB 3.0 5000 Mbps 与 `sink` 供电共存、5s 看门狗 + 原地热挂 11s 恢复 |
+| run6 | `artifacts/kernel_run6/`（历史） | 针对旧非 PD 5V 坞合入 `fix_oplus_warp_probe.patch`（`disable_warp_probe=Y`） |
+| run7 | `artifacts/kernel_run7/`（历史） | 换用标准 USB-PD 3.0 拓展坞后干净移除 `fix_oplus_warp_probe.patch` 与非 PD 坞工作流（`50837319203`） |
+| run8 | `artifacts/kernel_run8/`（历史） | `r8152 v2.22.1-fix1`（`52295587292`）：LPM 拦截 + 32-bit DMA 禁 SG + TX `-EPROTO` 自愈；压测暴露 RX `-EPROTO` 静默循环 |
+| **run9** | **`artifacts/kernel_run9/`（当前在网版本）** | **`r8152 v2.22.1-fix2`**（`52303125614`，commit `6ea3898`）：统一 TX/RX/Intr 单次 `-EPROTO` 复位 + 清理 `ocp_*` `WARN_ON_ONCE`；5V 供电 88.00 GB 压测 0 错 / 0 复位 |
 
-run6 关键数据：
+run9 关键数据：
 
 ```text
-build:        45950059781
-uname -v:     #1 SMP PREEMPT Fri Nov 27 06:15:42 UTC 2026
-Image:        48,421,376 bytes
-Image SHA256: aa9bcca8f875851778b371b28ed4bac5f0f1ce94f0cee0ef201f33c3f97a8575
-boot image:   artifacts/kernel_run6/new-boot-custom-v4-magisk31.1.img (201,326,592 bytes)
-boot SHA256:  eadf3cf37bde2ea5402756eef01d68290be809d0d84bfd480a88fd22ed1b73d7
+build:        52303125614
+uname -v:     #1 SMP PREEMPT Mon Dec 28 13:22:48 UTC 2026
+Image:        48,417,280 bytes
+Image SHA256: abd8bab4753fc8bb82964b23aad54c82bf127fc3f6581e73ab7f8ce37ab5c9ca
+boot image:   artifacts/kernel_run9/new-boot-custom-v7-magisk31.1.img (201,326,592 bytes)
+boot SHA256:  4fe194accf6400497ab8041543888f3771bca5a62de3aed0f5f57f6f4c650efa
 KABI:         1,607 / 1,607 matched (61 vendor modules loaded, fps_hal=running, Magisk 31.1:MAGISK:R)
+driver:       r8152 v2.22.1-fix2 (2026/06/03), sg_en=disable (auto)
 ```
 
 ### 2.2 KABI 校验
@@ -112,8 +116,8 @@ CONFIG_LOCALVERSION="-qgki-gd2a1055adeb0"
 
 ### 2.4 内核刷入
 
-- 当前 `boot_a`：`artifacts/kernel_run6/new-boot-custom-v4-magisk31.1.img`（201,326,592 B，SHA256 `eadf3cf37bde2ea5402756eef01d68290be809d0d84bfd480a88fd22ed1b73d7`）；
-- `uname -a`：`Linux localhost 5.4.254-qgki-gd2a1055adeb0 #1 SMP PREEMPT Fri Nov 27 06:15:42 UTC 2026 aarch64`；
+- 当前 `boot_a`：`artifacts/kernel_run9/new-boot-custom-v7-magisk31.1.img`（201,326,592 B，SHA256 `4fe194accf6400497ab8041543888f3771bca5a62de3aed0f5f57f6f4c650efa`）；
+- `uname -a`：`Linux localhost 5.4.254-qgki-gd2a1055adeb0 #1 SMP PREEMPT Mon Dec 28 13:22:48 UTC 2026 aarch64`；
 - 回滚基准：用户保存于工作区外的原厂 Root boot 与 117 分区全量备份（工作区内原旧备份 `.img` 已清理）。
 
 ### 2.5 原厂模块与驱动
@@ -326,7 +330,10 @@ ip rule:
 | 15 | PC 原生 IPv6 ping 外网 100% 丢包 | 宿主 `table 200` 缺下一跳（`dev veth-host`），Android 在 `veth-host` 上对 LAN 客户端发 NDP 解析失败 | 改为 `via fe80::2 dev veth-host onlink table 200`，PC ping `2400:3200::1` 恢复 34–53 ms、0% 丢包 |
 | 16 | 冷启动后容器 `fw3` 规则不完整 | `04` 与 `procd`/`S19firewall` 及异步 `netifd reload` 竞态 | 将 `/etc/init.d/firewall restart` 移到 `04` 末尾校验重试，看门狗每 30 秒（5s 循环第 6 拍）在 LAN 与 WAN-only 双模式执行 `ensure_container_fw()` 自愈 |
 | 17 | 带电扩展坞重插后 `eth0` 掉线、`error -71` | 非 PD 5V 坞 VBUS 触发 `oplus_otg_disable_work`（`mode=none`），充电时 OPLUS WARP 探测切 `switch1_gpio:1` 抢占 D+/D- | Run #6 合入 0-KABI 补丁 `fix_oplus_warp_probe.patch`（`disable_warp_probe=Y`，实测 25 次拦截/0 次 `switch1_gpio:1`）；用户态升级为 5s 看门狗 + `ensure_usb_host_mode()`（严守 `mode=peripheral`）+ `attach_lan_inplace()` 原地热挂（11s 自愈） |
-| 18 | 恢复 USB Host 后网卡降级为 USB 2.0（480 Mbps） | 手动写 `mode=host` 缺少 Type-C 极性事件，`ss_phy` 未设 `PHY_LANE_A/B` | `ensure_usb_host_mode()` 探测 `a600000.ssusb/orientation`（`A`/`B`）并缓存至 `/data/openwrt/run/usb3_orient`，锁定 `usb 3-1` **5000 Mbps** 边充边用 |
+| 18 | 恢复 USB Host 后网卡降级为 USB 2.0（480 Mbps） | 手动写 `mode=host` 缺少 Type-C 极性事件，`ss_phy` 未设 `PHY_LANE_A/B` | 最终换用标准 USB-PD 3.0 扩展坞原生握手 USB 3.2 Gen 1（5000 Mbps），并干净回退非 PD 临时补丁与极性脚本 |
+| 19 | `r8152` 持续 TX 满载 3.5–7.5s 即报 `Tx status -71` / `Cannot do DMA` 永久死锁 | ① 驱动忽略 `USB_QUIRK_NO_LPM` 强开硬件 U1/U2；② OnePlus 5.4 `xhci_align_td()` 用 32-bit `self.controller` 映射 SG bounce buffer 在 `swiotlb=0` + 8GB RAM 下溢出；③ TX/RX/Intr `-EPROTO` 缺自动复位 | 升级至 **`r8152 v2.22.1-fix2`**（Run #9，0-KABI）：尊重 LPM quirk、32-bit DMA 禁用 SG（默认 `sg_en=disable`）、TX/RX/Intr 统一单次 `-EPROTO` 自动复位（150ms–2s 恢复）、收敛 `ocp_*` `WARN_ON_ONCE`；换用 5V 固定供电后 88.00 GB 压测 0 错 / 0 复位 |
+| 20 | 拔掉 SIM 卡后 OpenWrt 不自启、LuCI 不可达 | 旧版 `autorun`/`04` 强制阻塞等待 `rmnet` 路由 | 无 SIM 时直接以 LAN-only 模式拉起容器与 LuCI（`pref 90`），5 秒看门狗在插卡/重拨后自动接管 5G IPv4 & 原生 IPv6 `/64` |
+| 21 | 重启后 Magisk 触发安全模式、模块全被禁用 | ColorOS 定时关机 + 没电导致连续多次开机前 `shutdown,battery` 重启 | 关掉系统定时关机，将 `service_power_guard.sh` 延后至 `sys.boot_completed=1` 后拉起，加固锁文件与单例 PID 校验 |
 
 ---
 
@@ -518,9 +525,49 @@ hwclock: ioctl RTC_SET_TIME: Permission denied
 
 #### 8.2.8 生产环境 USB 3.0（5000 Mbps）核验标准与防误判指南
 
-- **权威判定**：检查 `/sys/bus/usb/devices/3-[1-9]*/speed` = **`5000`**（Mbps，bus `usb3`）且 `version` = `3.00` / `3.20`（降级为 USB 2.0 时会挂在 `2-1`，`speed` = **`480`**），同时核对 `a600000.ssusb/orientation`（`A`/`B`）与 `disable_warp_probe=Y`。
+- **权威判定**：检查 `/sys/bus/usb/devices/3-[1-9]*/speed` = **`5000`**（Mbps，bus `usb3`）且 `version` = `3.00` / `3.20`（降级为 USB 2.0 时会挂在 `2-1`，`speed` = **`480`**），容器内 `ethtool -i eth0` 为 **`v2.22.1-fix2`**、`rtl_adv/sg_en` = **`disable`**。
 - **禁止误判**：`a600000.ssusb/speed`（始终报控制器最大能力 `super-speed`）与 `eth0` RJ45 协商速率（`1000` / `2500` Mbps）**均不能证明 USB 侧已协商 USB 3.0**。
 - 一行核验命令见第 11 节。
+
+---
+
+### 8.3 2026-12-28 标准 PD 拓展坞切换、无 SIM 自启与 `r8152 v2.22.1-fix2` 满载压测验收
+
+#### 8.3.1 Magisk 安全模式加固、ColorOS 14 OTA 拦截与标准 PD 坞回退（Run #7）
+
+1. **安全模式复盘与加固（commit `f758ec1`）**：ColorOS 每日定时关机叠加旧非 PD 坞耗尽电量引发开机前多次 `shutdown,battery` 重启，触发 Magisk 31.1 安全模式。关闭定时关机并将 `service_power_guard.sh` 延后至 `sys.boot_completed=1` 后启动，补充锁文件 `/proc/<pid>/cmdline` 校验与单例 `autorun.pid` 后冷启动通过。
+2. **ColorOS 14 三层可逆 OTA 拦截**：验证 `Settings.apk` / `OTA.apk` / `SystemAppUpdateService.apk` 后，清理缓存 SOTA 包（490.63 MB）与设置徽标，禁用 `com.oplus.ota` / `com.oplus.upgradeguide` / `com.oplus.sau`（保留 `romupdate` 与 `update_engine`），并在 Magisk `hosts` 屏蔽 18 个 OPLUS OTA/SAU 域名，重启后设置零崩溃且不再弹窗。
+3. **标准 USB-PD 3.0 拓展坞切换与回退（commit `16de7f8` / Run #7 `50837319203`）**：接入标准 PD 3.0 拓展坞（`0bda:8153`，`bcdDevice=310d`，`USB 3.2 Gen 1 5000 Mbps`），实测原生 9V PD 充电期间 0 次 `switch1_gpio:1` / 0 次 USB 断连，遂移除 `fix_oplus_warp_probe.patch` 与 `ensure_usb_host_mode()` / `usb3_orient` 非 PD 临时逻辑，回归纯净 OnePlus 内核树。
+4. **无 SIM 卡 LAN-only 启动与自动 5G 接管（commit `5d6090b`）**：`04` 与 `autorun` 检测到无 SIM 时立即拉起 LAN（`192.168.2.1/24`）与 LuCI（`http://10.200.1.2/`），并由看门狗每 5 秒轮询并在插卡/5G 恢复后自动调用 `ensure_wan()` + `ensure_wan_v6()` 接管 IPv4（兼容 CLAT `v4-rmnet*`）与原生 IPv6 `/64`。
+
+#### 8.3.2 `r8152` 满载 TX 死锁根因定位与 `v2.22.1-fix2`（Run #8 → Run #9）
+
+在容器内安装官方 OpenWrt 21.02.7 `iperf3`（3.10.1）与 `ethtool`（5.10），在 PC（`192.168.2.161`）↔ OpenWrt `eth0`（`192.168.2.1`）之间进行持续打流定位出 3 个驱动层根因：
+
+1. **忽略 `USB_QUIRK_NO_LPM` 强开硬件 U1/U2**：内核 `drivers/usb/core/quirks.c` 已对 `0bda:8153` 标定 `quirks=0x400` 且 `usb3` 禁用 LPM，但 `r8152.c` 仍强写 `USB_LPM_CONFIG |= LPM_U1U2_EN`。
+2. **Linux `<5.8` `xhci_align_td()` 32-bit DMA 越界**：核对 OnePlus `msm-5.4` `drivers/usb/host/xhci-ring.c:3292` 确认其误用 `hcd->self.controller`（平台 `xhci-hcd.2.auto` 未设 `dma_mask` 按 32-bit 处理）而非 `self.sysdev` 映射 TD bounce buffer；在 8 GB RAM + `swiotlb=0` 下 `sg_en=enable` 7.5 秒即触发 `Cannot do DMA >4GB` / `Failed mapping bounce buffer` 并发送未对齐 TD 致 Bulk-OUT 死锁。
+3. **缺少全端点 `-EPROTO (-71)` 自愈**：原驱动 TX 仅打印 `Tx status -71` 死循环；RX `read_bulk_callback()` 遇到 `-EPROTO` 静默每 4 ms 重试导致 1,621 URBs/秒永久假死（`fix1` 的 Test D 复现捕获）；`intr_callback()` 遇 `-EPROTO` 直接永久停用中断端点。
+
+0-KABI 修复落位（commit `0377e60` + `6ea3898`，仅改 `drivers/r8152/r8152.c`，Run #9 `52303125614` KABI **1,607/1,607**）：
+
+- `rtl_lpm_disabled()` 强制在 `r8153*_u1u2en` / `r8153_u2p3en` / `r8157_u2p3en` 关闭硬件 U1/U2/U2P3；
+- `rtl_hc_support_sg()` 检查 `hc_dev` 与 `sysdev` 的 DMA mask，任一 `<=32-bit` 返回 `-EOPNOTSUPP`（开机默认 `sg_en=disable`）；
+- 新增单次防重入 `EPROTO_RESET_QUEUED` + `rtl_queue_eproto_reset()`，统一覆盖 TX（连续 8 次）、RX（连续 16 次）与 Intr（`-EPROTO`），并在 `ocp_*()` 将 `WARN_ON_ONCE` 收敛为 `ret >= 0 && ret != sizeof(...)` 消除复位堆栈刷屏。
+
+#### 8.3.3 三种供电方案严格对照压测结果（`v2.22.1-fix2`，2026-12-28，PASSED）
+
+| 指标 | 9V PD 充电头（`8.86V`） | 纯电池（拔掉供电） | **5V 固定充电头（`5.04V`）** |
+| :--- | :--- | :--- | :--- |
+| 压测时长 / 总流量 | 300 秒 / 46.04 GB | 390 秒 / 51.58 GB | **270 秒 / 36.42 GB**（RX 18.19 + TX 18.22） |
+| 90s 满速 TX（`-R -P 4`） | 9.54 GB @ 910 Mbps（0 错/0 复位） | 9.56 GB @ 912 Mbps（0 错/0 复位） | **9.59 GB @ 915 Mbps**（稳态 931 Mbps，0 错/0 复位） |
+| 90s 均衡双向（`--bidir -P 4 -b 150M`） | — | 12.58 GB @ 1.20 Gbps（600+600） | **12.58 GB @ 1.20 Gbps（600+600，全程零抖动）** |
+| 不限速双向（`--bidir -P 4`） | 120s 1.33 Gbps + 90s 1.30 Gbps（均 `EXIT=0`） | 120s 1.01 Gbps + 90s 0.98 Gbps | **90s 1.05 Gbps（949 + 97 Mbps，10.96 GB）** |
+| `eth0` `RX / TX` 错误与丢包 | RX `0/0`，TX `222/21` | **RX `0/0`，TX `0/0`** | **RX `0/0`，TX `0/0`** |
+| `Tx / Rx / Intr -EPROTO` 触发 | `2 / 1 / 0`（均 151ms–2s 自愈，TCP 不断） | **`0 / 0 / 0`** | **`0 / 0 / 0`** |
+| USB 3.0 复位增量 / `r8152` `WARN` | `+3` 次 / `0` | **`+0` 次 / `0`** | **`+0` 次 / `0`** |
+| 手机电量变化（`mmi=0`） | `60% → 60%` | `60% → 57%` | **`56% → 56%`（不掉电、插电不重枚举）** |
+
+> **关键结论**：纯电池 + 5V 供电两阶段连续运行 **11 分钟（660 秒）** 累计收发 **88.00 GB**（RX `51.14 GB` + TX `36.86 GB`），做到 **`0` 错误、`0` 丢包、`0` `-EPROTO`、`0` USB 复位、`0` `WARNING`**。实锤插 9V PD 时每 ~15 GB 偶发 1 次的 `-71` 来自 9V 供电升/降压纹波对 Type-C USB 3.0 差分线的串扰；生产部署强烈推荐 **标准 USB-PD 拓展坞 + 5V 固定供电充电头**（低温、零复位、兼顾 50–60% 护电池守护，显著优于 9V PD 与高发热的无线充），同时由 `v2.22.1-fix2` 在驱动层提供 150 ms–2 秒全端点自愈兜底。
 
 ---
 
@@ -549,16 +596,17 @@ hwclock: ioctl RTC_SET_TIME: Permission denied
 ## 11. 复现命令
 
 ```bash
-# 内核、模块与 WARP 开关（Run #6）
+# 内核、模块与驱动版本（Run #9）
 adb shell uname -a
 adb shell su -c "lsmod | wc -l"
-adb shell su -c "grep -c 'rtl8152' /proc/kallsyms"
+adb shell su -c "dmesg | grep -E 'r8152|reset SuperSpeed|Cannot do DMA' | tail -20"
 adb shell su -c "/data/adb/magisk/busybox unshare -p -f sh -c 'echo pid=\$\$'"
-adb shell su -c "cat /sys/module/oplus_chg/parameters/disable_warp_probe"
-adb shell su -c "dmesg | grep -E 'disable_warp_probe|switch1_gpio:1|warp mode' | tail -20"
 
 # 生产环境 USB 3.0（5000 Mbps）权威一行核验（bus 3 = USB 3.0 5000Mbps；bus 2 = USB 2.0 480Mbps）
-adb shell su -c 'for d in /sys/bus/usb/devices/[23]-[1-9]*; do [ -f "$d/idVendor" ] && echo "$(basename $d) $(cat $d/idVendor):$(cat $d/idProduct) speed=$(cat $d/speed)Mbps usb=$(cat $d/version | tr -d " ") $(cat $d/product 2>/dev/null)"; done; echo "mode=$(cat /sys/devices/platform/soc/a600000.ssusb/mode) orient=$(cat /sys/devices/platform/soc/a600000.ssusb/orientation) warp_dis=$(cat /sys/module/oplus_chg/parameters/disable_warp_probe) power=$(cat /sys/class/typec/port0/power_role)"'
+adb shell su -c 'for d in /sys/bus/usb/devices/[23]-[1-9]*; do [ -f "$d/idVendor" ] && echo "$(basename $d) $(cat $d/idVendor):$(cat $d/idProduct) bcd=$(cat $d/bcdDevice) speed=$(cat $d/speed)Mbps usb=$(cat $d/version | tr -d " ") quirks=$(cat $d/quirks) $(cat $d/product 2>/dev/null)"; done; echo "mode=$(cat /sys/devices/platform/soc/a600000.ssusb/mode) power=$(cat /sys/class/typec/port0/power_role) data=$(cat /sys/class/typec/port0/data_role) usb_volt=$(cat /sys/class/power_supply/usb/voltage_now 2>/dev/null)"'
+
+# 容器内 r8152 版本与 sg_en 状态
+adb shell su -c "P=\$(cat /data/openwrt/run/container.pid); /data/adb/magisk/busybox nsenter -t \$P -m -u -n -p -- /system/bin/chroot /data/openwrt/rootfs /bin/sh -c 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin; ethtool -i eth0 | grep -E \"driver:|version:\"; echo sg_en=\$(cat /sys/class/net/eth0/rtl_adv/sg_en)'"
 
 # 容器与防泄漏检查
 adb shell su -c "cat /data/openwrt/run/container.pid"

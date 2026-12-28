@@ -34,7 +34,7 @@
 
 | 文件 | 位置 | 内容 | SHA256 |
 | :--- | :--- | :--- | :--- |
-| `artifacts/kernel_run6/new-boot-custom-v4-magisk31.1.img` | 本地工作区（当前活跃产物，201,326,592 B） | Magisk 31.1 ramdisk + 自定义内核 Run #6（build `45950059781`，含 `disable_warp_probe=Y`） | `eadf3cf37bde2ea5402756eef01d68290be809d0d84bfd480a88fd22ed1b73d7` |
+| `artifacts/kernel_run9/new-boot-custom-v7-magisk31.1.img` | 本地工作区（当前活跃产物，201,326,592 B） | Magisk 31.1 ramdisk + 自定义内核 Run #9（build `52303125614`，纯净原厂树 + `r8152 v2.22.1-fix2`） | `4fe194accf6400497ab8041543888f3771bca5a62de3aed0f5f57f6f4c650efa` |
 | `<你的外部备份路径>\stock_magisk_boot.img` | 外部备份 | 原厂内核 + 初始 Magisk Root（原厂回滚基准） | 见外部备份校验记录 |
 | `<你的外部备份路径>\firmware_LE2120_14.0.0.1901\boot.img` | 外部备份 | 官方原厂 boot（未 Root） | 见官方包 |
 
@@ -112,21 +112,17 @@ adb shell su -c "chmod 755 /data/adb/service.d/00_openwrt.sh"
 adb shell su -c "rm -f /data/openwrt/disable_autorun"
 ```
 
-### 2.5 扩展坞 USB Host / 容器 `fw3` / WARP 快充开关快速排查
+### 2.5 扩展坞 USB 网卡 / 容器 `fw3` / ColorOS OTA 拦截快速排查
 
-- **手机浏览器打不开 `http://10.200.1.2/` 或 PC 无外网**：确认容器 `fw3` 规则存在（看门狗每 30 秒，即 5 秒循环的第 6 拍，会在 LAN 与 WAN-only 双模式下自动自愈）：
+- **手机浏览器打不开 `http://10.200.1.2/` 或 PC 无外网**：确认容器 `fw3` 规则存在（看门狗每 30 秒，即 5 秒循环的第 6 拍，会在全模式下自动自愈）：
   ```bash
   adb shell su -c "P=\$(cat /data/openwrt/run/container.pid); /data/adb/magisk/busybox nsenter -t \$P -m -u -n -p -- /system/bin/chroot /data/openwrt/rootfs /bin/sh -c 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin; iptables -t nat -S zone_wan_postrouting; iptables -S zone_wan_input'"
   ```
-- **带电扩展坞重插后 `eth0` 未立即出现**：5 秒看门狗会自动调用 `ensure_usb_host_mode()`（探测并缓存 `a600000.ssusb/orientation` A/B 至 `/data/openwrt/run/usb3_orient`，锁定 USB 3.0 5000 Mbps）并执行 `attach_lan_inplace()` 原地热挂（不重启 `procd`、不断 `10.200.1.2`，实测约 **11 秒**自愈；仅在原地挂载失败时回退 `04` 重启）。若使用非 PD 5V 扩展坞且冷重启后未充电（`power_role=[source]`），拔插一次扩展坞供电即可切回 `[sink]` 并自动挂回 `eth0`。
-- **Run #6 内核（含 `fix_oplus_warp_probe.patch`）如需临时恢复原厂 WARP 快充**（直插原装快充头、不接扩展坞时），无需重刷内核，直接运行时切换参数：
+- **拓展坞热插拔或供电切换后 `eth0` 未立即出现**：5 秒看门狗检测到宿主出现 `eth0` 后会自动执行 `attach_lan_inplace()` 原地热挂进 OpenWrt netns（不重启 `procd`、不断 `10.200.1.2`；仅在失败时回退 `04` 重启）。若大流量偶发 USB 3.0 链路抖动，`r8152 v2.22.1-fix2` 会在 150 ms–2 秒内自动完成 USB 复位；24/7 长期部署推荐搭配 **5V 固定供电充电头** 消除 9V PD 纹波干扰。
+- **ColorOS 14 OTA 拦截回退（如需恢复系统更新检查）**：
   ```bash
-  # 确认当前状态（Run #6 默认 Y，权限 0644）
-  adb shell su -c "cat /sys/module/oplus_chg/parameters/disable_warp_probe"
-  # 临时恢复 WARP 探测（重启后自动恢复默认禁用 1 / Y）
-  adb shell su -c "echo 0 > /sys/module/oplus_chg/parameters/disable_warp_probe"
-  # 重新禁用 WARP 探测（保护 USB Host 网卡）
-  adb shell su -c "echo 1 > /sys/module/oplus_chg/parameters/disable_warp_probe"
+  adb shell su -c "pm enable com.oplus.ota; pm enable com.oplus.upgradeguide; pm enable com.oplus.sau"
+  # 并从 /data/adb/modules/hosts/system/etc/hosts 删除 # BEGIN OPLUS OTA BLOCK ~ # END OPLUS OTA BLOCK 区块
   ```
 
 ---
@@ -164,10 +160,10 @@ $backup = "<你的外部备份路径>"
 
 这会恢复原厂内核 + Magisk，**不动数据分区**。
 
-### 3.3 恢复自定义内核（Run #6）
+### 3.3 恢复自定义内核（Run #9）
 
 ```powershell
-& $fb flash boot_a artifacts\kernel_run6\new-boot-custom-v4-magisk31.1.img
+& $fb flash boot_a artifacts\kernel_run9\new-boot-custom-v7-magisk31.1.img
 & $fb reboot
 ```
 

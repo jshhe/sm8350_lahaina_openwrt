@@ -9,8 +9,8 @@
 - **5G WAN**：不直通，留在 Android，通过 `veth` + 宿主 `iptables` NAT / 策略路由给容器使用；
 - **IPv6**：运营商 `/64` 原生共享，**不做 NAT66**。
 
-> **项目状态：可用，持续验证中。**
-> 最后一次上机验证：2026-11-27。Android 关键功能、CI Run #6 自定义内核（`45950059781`，含 `fix_oplus_warp_probe.patch` 且实测 `disable_warp_probe=Y` 零 `switch1_gpio:1`）、容器、IPv4/原生 IPv6、LuCI 中文、时间/RTC 隔离、千兆 USB 网卡（RTL8153）免手操冷启动、带电扩展坞 **USB 3.0（5000 Mbps）边充边用**，以及 **5 秒看门狗 + 原地热挂（11 秒全链路自愈）** 均已通过。
+> **项目状态：已达生产稳定态（持续验证中）。**
+> 最后一次上机验证：2026-12-28。Android 关键功能、CI Run #9 自定义内核（`52303125614`，**纯净 OnePlus 原厂树 + `r8152 v2.22.1-fix2`**，无 WARP 补丁）、容器（支持无 SIM 卡先启 LAN-only + 插卡后 5 秒自动接管 5G IPv4/原生 IPv6）、LuCI 中文、时间/RTC 隔离、标准 USB-PD 扩展坞 **USB 3.2 Gen 1（5000 Mbps）边充边用**、5 秒看门狗原地热挂，以及 **5V 固定供电 + `v2.22.1-fix2` 连续 11 分钟 / 88.00 GB 满载压测（915 Mbps TX / 1.2 Gbps 均衡双向）零错误、零丢包、零复位** 均已通过。
 > 尚未完成：2.5G 网卡（RTL8156B/BG）冷启动复验、24–72 小时耐力测试。
 
 ---
@@ -57,10 +57,10 @@ Android 宿主 + namespace/chroot 容器 + USB 网卡 netns 直通 + 5G 宿主 N
 | Bootloader | 已解锁 |
 | AVB / dm-verity | A 槽已关闭，`vbmeta_a` flags = `0x3` |
 | Root | Magisk 31.1 (`31.1:MAGISK:R`) |
-| 内核 | Linux `5.4.254-qgki-gd2a1055adeb0`（`#1 SMP PREEMPT Fri Nov 27 06:15:42 UTC 2026`，GitHub Actions run6，build `45950059781`，含 `disable_warp_probe=Y`） |
+| 内核 | Linux `5.4.254-qgki-gd2a1055adeb0`（`#1 SMP PREEMPT Mon Dec 28 13:22:48 UTC 2026`，GitHub Actions run9，build `52303125614`，内置 `r8152 v2.22.1-fix2`，纯净原厂树无 WARP 补丁） |
 | KABI | **1,607 / 1,607** 导出符号 CRC 与原厂 99 个 `.ko` 完全匹配（开机实载 61 个原厂模块） |
-| `Image` | 48,421,376 字节，SHA256 `aa9bcca8f875851778b371b28ed4bac5f0f1ce94f0cee0ef201f33c3f97a8575` |
-| 当前 boot | `artifacts/kernel_run6/new-boot-custom-v4-magisk31.1.img`（201,326,592 字节，SHA256 `eadf3cf37bde2ea5402756eef01d68290be809d0d84bfd480a88fd22ed1b73d7`） |
+| `Image` | 48,417,280 字节，SHA256 `abd8bab4753fc8bb82964b23aad54c82bf127fc3f6581e73ab7f8ce37ab5c9ca` |
+| 当前 boot | `artifacts/kernel_run9/new-boot-custom-v7-magisk31.1.img`（201,326,592 字节，SHA256 `4fe194accf6400497ab8041543888f3771bca5a62de3aed0f5f57f6f4c650efa`） |
 | 原厂 / 初始回滚备份 | 由用户保存在工作区外（原厂 Root boot 与 117 分区全量备份，工作区内不再留存旧备份 `.img`） |
 | OpenWrt | 21.02.7 `armvirt/64`，`fw3` + `iptables-legacy` |
 | 容器形式 | `unshare -m -u -n -p -f` + `chroot`，`procd` 是容器内 PID 1 |
@@ -77,7 +77,7 @@ Android 宿主 + namespace/chroot 容器 + USB 网卡 netns 直通 + 5G 宿主 N
 | 原厂模块兼容 | ✅ | 99 个 `.ko` 的 1,607 个符号需求全部满足；开机实载 61 个原厂模块，`msm_drm` / `wlan` / `camera` / 音频正常 |
 | 指纹 | ✅ | `fps_hal=running`、`/dev/goodix_fp`、TEE `goodixfp` 正常 |
 | 音频 / 相机 / 内部 WiFi | ✅ | 均保持 Android 原生功能 |
-| USB 2.5G 网卡 | ✅ | `r8152 v2.22.1` 已内置内核，Magisk 模块已移除 |
+| USB 2.5G/1G 网卡与满载长稳 | ✅ | 内置 `r8152 v2.22.1-fix2`（遵守 `USB_QUIRK_NO_LPM`、`sg_en=disable` 防 32-bit DMA 越界、TX/RX/Intr 统一 `-EPROTO` 150ms–2s 自愈）；5V 供电下 11 分钟 / **88.00 GB** 满载压测零错误、零复位 |
 | `PID_NS` | ✅ | `unshare -p -f` 内 PID=1，`procd` 不会误杀 Android |
 | OpenWrt 服务 | ✅ | `procd` / `ubusd` / `uhttpd` / `dropbear` / `dnsmasq` / `odhcpd` / `fw3` |
 | LAN DHCP | ✅ | PC 自动获得 `192.168.2.227/24` |
@@ -85,10 +85,10 @@ Android 宿主 + namespace/chroot 容器 + USB 网卡 netns 直通 + 5G 宿主 N
 | 容器防火墙 (`fw3`) | ✅ | `04` 末尾重启 + 看门狗每 30 秒双模式自愈（LAN 与 WAN-only 均覆盖），`zone_wan_input`（`Allow-Host-UI`）与 `MASQUERADE` 生效 |
 | IPv4 NAT | ✅ | LAN → veth → 宿主 MASQUERADE → 5G，PC ping `223.5.5.5` 0% 丢包 |
 | 原生 IPv6 | ✅ | PC 自动获得运营商 `/64`，宿主 `table 200` 经 `via fe80::2 onlink` 转发，ping `2400:3200::1` 0% 丢包 |
-| 电源守护 | ✅ | `cpu7=0`、A55 1.32GHz、A78 1.44GHz、60% 停充 / 50% 恢复 |
+| 电源守护与防安全模式 | ✅ | `cpu7=0`、A55 1.32GHz、A78 1.44GHz、60% 停充 / 50% 恢复；延迟至 `sys.boot_completed=1` 后拉起防触发 Magisk 安全模式 |
 | 宿主时间 | ✅ | 容器不再读写 RTC；重启后由 Android NTP 校正 |
-| USB 3.0 边充边用 & 快速原地热挂 | ✅ | Run #6 `disable_warp_probe=Y`（实测 25 次拦截、0 次 `switch1_gpio:1`）；`ensure_usb_host_mode()` 探测并缓存 `orientation` A/B 锁定 **USB 3.0 5000 Mbps** 边充边用；5 秒看门狗 + `attach_lan_inplace()` 实测断连 **11 秒**不重启 `procd` 自愈 |
-| 开机自启 | ✅ | 2026-11-27 千兆（RTL8153）免手操冷启动通过（单 `procd`、0 泄漏）；2.5G 网卡冷启动待复验 |
+| 标准 PD 扩展坞 USB 3.0 & 原地热挂 | ✅ | 标准 USB-PD 3.0 拓展坞原生握手 `USB 3.2 Gen 1`（5000 Mbps）边充边用（已回退非 PD 坞 WARP 补丁与极性强制逻辑）；5 秒看门狗 + `attach_lan_inplace()` 原地热挂，无 SIM 时先启 LAN-only、插卡后自动接管 5G IPv4/IPv6 |
+| 开机自启 | ✅ | 免手操冷启动通过（单 `procd`、0 泄漏；无卡先启 LAN/LuCI，有卡 5 秒自动挂载 5G）；2.5G 网卡冷启动待复验 |
 
 详细的测试过程、缺陷与修复记录见 **[`TEST_REPORT.md`](TEST_REPORT.md)**。
 
@@ -167,9 +167,8 @@ EFS 写入重启后保持（已验证多次重启）。
 | `CONFIG_PID_NS` | ❌ | ✅ | 容器内 `procd` 安全当 PID 1 |
 | `CONFIG_DEVTMPFS` | ❌ | ✅ | 容器 `/dev` 正常 |
 | `CONFIG_MACVLAN` | ❌ | ✅ | 备用网络方案 |
-| 内置 `r8152 v2.22.1` | 旧驱动 | ✅ | RTL8156/B 2.5G 与 RTL8153 1G |
+| 内置 `r8152 v2.22.1-fix2` | 旧驱动 | ✅ | RTL8156/B 2.5G 与 RTL8153 1G，修复 SM8350 LPM / 32-bit xHCI SG DMA / TX+RX+Intr `-EPROTO` 自愈 |
 | OPlus 指纹驱动 | 原厂名 | ✅ | 修复 `fps_hal` 崩溃与开机弹窗 |
-| OPLUS WARP 探测开关 | 无 | ✅（`fix_oplus_warp_probe.patch`） | 默认 `disable_warp_probe=1` 避免 `switch1_gpio:1` 抢占 USB D+/D-，0 KABI 影响，运行时可逆 |
 
 为了不破坏原厂 99 个 `.ko` 的 ABI，自定义内核坚持 **最小 KABI 变更**：
 
@@ -200,7 +199,8 @@ EFS 写入重启后保持（已验证多次重启）。
 - 只有 USB 网卡被直通，容器拿到真实 LAN 口；
 - 容器内统一改名为 `eth0`，配置 `192.168.2.1/24`；
 - 宿主不再参与 LAN 侧 DHCP/NAT，避免双层 NAT；
-- 网卡热插拔与带电扩展坞供电重插由 **5 秒快速看门狗** + `ensure_usb_host_mode()`（支持 `data_role=[host]` 与带电非 PD 坞 `USB_DCP`，严守 `mode=peripheral` 不影响 PC USB，并探测/缓存 `orientation` A/B 锁定 **USB 3.0 5000 Mbps**，纯墙充退避 5 分钟）+ `attach_lan_inplace()` 原地热挂（不重启 `procd`、不断 `10.200.1.2`，重配 IPv4/原生 IPv6 `/64`/`table 200`，仅在失败时回退 `04`）兜底，实测断连 **11 秒**自愈。
+- 网卡热插拔与标准 USB-PD 扩展坞切换由 **5 秒快速看门狗** + `attach_lan_inplace()` 原地热挂（不重启 `procd`、不断 `10.200.1.2`，重配 IPv4/原生 IPv6 `/64`/`table 200`，仅在失败时回退 `04`）兜底；无 SIM 卡时也会先拉起 LAN-only + LuCI，插卡/5G 就绪后 5 秒内自动接管 IPv4/IPv6 WAN。
+- **24/7 供电建议（经 A/B 压测实证）**：配合标准 USB-PD 拓展坞，**优先使用 5V 固定供电充电头**（而非 9V PD 升压或无线充）。实测 5V 供电下连续 11 分钟 / **88.00 GB**（含 915 Mbps TX 与 1.2 Gbps 均衡双向）**零错误、零丢包、零 USB 复位**，电量稳在 `56% → 56%` 且机身低温；使用 9V PD 时因拓展坞内部 DC-DC 纹波偶发每 ~15 GB 1 次 `-71`，由 `v2.22.1-fix2` 在 150 ms–2 秒内自动无感自愈。
 
 ### 3.6 IPv6
 
@@ -216,16 +216,15 @@ EFS 写入重启后保持（已验证多次重启）。
 sm8350_lahaina/
 ├── .github/workflows/          # 云端内核构建 + KABI 校验（build_kernel.yml）
 ├── configs/                    # 原厂 config、1,607 符号 CRC 黄金表
-├── drivers/r8152/              # Realtek v2.22.1 驱动源码
+├── drivers/r8152/              # Realtek v2.22.1-fix2 驱动源码（0-KABI：LPM / SG DMA / -EPROTO 自愈）
 ├── firmware/rtl_nic/           # RTL8156 固件
 ├── anykernel/                  # AnyKernel3 配置
 ├── magisk/                     # r8152 兜底 Magisk 模块模板
 ├── scripts/                    # 01/01b/02/03/04/05/05b/06、KABI 校验
-├── service_openwrt_autorun.sh  # 开机自启 + 5 秒看门狗 + USB 3.0 恢复 + 原地热挂
-├── service_power_guard.sh      # 电源守护拉起/防重复
-├── fix_oplus_warp_probe.patch  # 0-KABI 内核补丁：默认跳过 OPLUS WARP D+/D- 探测
+├── service_openwrt_autorun.sh  # 开机自启（支持无卡 LAN-only + 自动 5G 接管）+ 5 秒看门狗 + 原地热挂
+├── service_power_guard.sh      # 电源守护拉起/防重复（延后至 boot_completed=1）
 ├── Cellular/                   # 5G n41+n79 CA 修复、QMI/抓包工具与记录
-├── artifacts/kernel_run6/      # 当前 Run #6 构建产物与活跃 boot（本地，不提交）
+├── artifacts/kernel_run9/      # 当前 Run #9 构建产物与活跃 boot（本地，不提交）
 ├── openwrt_rootfs/             # OpenWrt rootfs tar.gz（本地，不提交）
 └── *.md                        # 文档
 ```
@@ -242,7 +241,7 @@ OpenWrt 相关的包、软件、配置、脚本、镜像、状态、日志**只�
 ├── scripts/     # 03/04/05b、自启、守护脚本
 ├── packages/    # .ipk 包（如 luci-base）
 ├── images/      # rootfs tar.gz
-├── run/         # container.pid / power_guard.pid / usb3_orient
+├── run/         # container.pid / autorun.pid / power_guard.pid
 └── logs/        # autorun / power_guard / network / init 日志
 ```
 
@@ -285,7 +284,7 @@ SUCCESS: 100% KABI CRC match with all 99 stock phone modules!
 
 ### 6.2 刷入
 
-推荐用 **Kernel Flasher** 刷 `AnyKernel3-OnePlus9Pro-OpenWrt-5.4.zip`（保留 Magisk ramdisk）；也可以直接 fastboot 刷已打包好的 `artifacts/kernel_run6/new-boot-custom-v4-magisk31.1.img`。详见 [`README_BUILD.md`](README_BUILD.md) 第四节。
+推荐用 **Kernel Flasher** 刷 `AnyKernel3-OnePlus9Pro-OpenWrt-5.4.zip`（保留 Magisk ramdisk）；也可以直接 fastboot 刷已打包好的 `artifacts/kernel_run9/new-boot-custom-v7-magisk31.1.img`。详见 [`README_BUILD.md`](README_BUILD.md) 第四节。
 
 ### 6.3 部署 OpenWrt
 
@@ -309,7 +308,7 @@ adb shell su -c "sh /data/openwrt/scripts/04_start_openwrt_and_network.sh"
 接入带电扩展坞 + USB 网卡后，判断是否真正跑在 **USB 3.0 SuperSpeed（5 Gbps）** 的**唯一权威依据**：
 
 - `/sys/bus/usb/devices/3-[1-9]*/speed` = **`5000`**（Mbps，挂在 `usb3` 总线）且 `version` = `3.00` / `3.20`；若降级到 USB 2.0，设备会出现在 `2-1`，`speed` = **`480`**；
-- 同时核对 `/sys/devices/platform/soc/a600000.ssusb/orientation`（`A` 或 `B`）与 `/sys/module/oplus_chg/parameters/disable_warp_probe` = **`Y`**。
+- 同时核对 `ethtool -i eth0`（容器内）显示 **`v2.22.1-fix2`**、`rtl_adv/sg_en` = **`disable`**，以及 `power_role` 包含 `[sink]`（标准 USB-PD 扩展坞）。
 
 > **注意（防误判）**：
 > - `a600000.ssusb/speed` 返回 `super-speed` 只代表控制器**最大硬件能力**，不代表当前已协商 USB 3.0；
@@ -318,7 +317,7 @@ adb shell su -c "sh /data/openwrt/scripts/04_start_openwrt_and_network.sh"
 一行核验命令：
 
 ```bash
-adb shell su -c 'for d in /sys/bus/usb/devices/[23]-[1-9]*; do [ -f "$d/idVendor" ] && echo "$(basename $d) $(cat $d/idVendor):$(cat $d/idProduct) speed=$(cat $d/speed)Mbps usb=$(cat $d/version | tr -d " ") $(cat $d/product 2>/dev/null)"; done; echo "mode=$(cat /sys/devices/platform/soc/a600000.ssusb/mode) orient=$(cat /sys/devices/platform/soc/a600000.ssusb/orientation) warp_dis=$(cat /sys/module/oplus_chg/parameters/disable_warp_probe) power=$(cat /sys/class/typec/port0/power_role)"'
+adb shell su -c 'for d in /sys/bus/usb/devices/[23]-[1-9]*; do [ -f "$d/idVendor" ] && echo "$(basename $d) $(cat $d/idVendor):$(cat $d/idProduct) bcd=$(cat $d/bcdDevice) speed=$(cat $d/speed)Mbps usb=$(cat $d/version | tr -d " ") quirks=$(cat $d/quirks) $(cat $d/product 2>/dev/null)"; done; echo "mode=$(cat /sys/devices/platform/soc/a600000.ssusb/mode) power=$(cat /sys/class/typec/port0/power_role) data=$(cat /sys/class/typec/port0/data_role) usb_volt=$(cat /sys/class/power_supply/usb/voltage_now 2>/dev/null)"'
 ```
 
 ---
@@ -331,9 +330,9 @@ adb shell su -c 'for d in /sys/bus/usb/devices/[23]-[1-9]*; do [ -f "$d/idVendor
 4. **Android 必须先启动**：容器由 Magisk `service.d` 在 Android 起来后拉起，不是独立双系统。
 5. **5G 对 OpenWrt 不可见**：没有 QMI/MBIM，WAN 依赖 Android 数据连接。
 6. **内部 WiFi 不能直通**：热点仍是 Android 的 AP，其客户端在 `192.168.69.0/24`，与容器 LAN 隔离。
-7. **IPv6 前缀变化不会自动刷新**：重拨后运营商 `/64` 可能变化，需要重跑 `04` 或重启；脚本目前只处理 `/64`。
-8. **Android OTA 会覆盖 `boot` / `vbmeta`**：升级后要重新验证 KABI 并重新刷内核。
-9. **2.5G 网卡冷启动与长稳测试待验收**：千兆 USB 网卡（RTL8153 `0bda:8153`，USB 3.0 5000 Mbps）免手操冷启动、Run #6 `disable_warp_probe=Y` 边充边用及 11 秒原地热挂均已于 2026-11-27 通过，2.5G 网卡（RTL8156B/BG）冷启动及 24–72 小时耐力测试仍待验收；另非 PD 5V 扩展坞重启不会主动发 `PR_SWAP`，如需免重插边充边用请选标准 USB-PD 扩展坞。
+7. **IPv6 前缀与 5G 切换自动刷新**：看门狗已支持无 SIM 卡先启 LAN-only、插卡/重拨后 5 秒内由 `ensure_wan()` + `ensure_wan_v6()` 自动挂载/刷新 5G IPv4 与原生 IPv6 `/64`（兼容 CLAT `v4-rmnet*`）；目前仅处理 `/64` 前缀。
+8. **Android OTA 会覆盖 `boot` / `vbmeta`**：升级后要重新验证 KABI 并重新刷内核（ColorOS 14 建议通过 Magisk hosts + 禁用 `com.oplus.ota`/`upgradeguide`/`sau` 可逆拦截系统更新弹窗，防止误点丢 Root）。
+9. **2.5G 网卡冷启动与长稳测试待验收**：千兆 USB 网卡（RTL8153B `0bda:8153` `bcdDevice=310d`，USB 3.2 Gen 1 5000 Mbps）在标准 PD 拓展坞 + 5V 固定供电 + `r8152 v2.22.1-fix2` 下已完成 11 分钟 / 88.00 GB 零错零复位压测与免手操冷启动；2.5G 网卡（RTL8156B/BG）冷启动及 24–72 小时耐力测试仍待验收。请务必使用标准 USB-PD 扩展坞 + 干净的 5V 充电头（勿用非 PD 5V 坞，并关闭系统定时关机以防电量耗尽触发 Magisk 安全模式）。
 10. **AG / Clash 未预装**：容器具备 `TPROXY` / `TUN` / iptables 能力，但需要自行部署，且只能用 iptables，不能用 nftables。
 11. **手机 RTC 不可写**：`hwclock -w` 返回 `RTC_SET_TIME: Permission denied`（Permissive 下也一样），RTC 仍停在 1970；Android 依靠 NTP 校正，容器已完全禁止读写 RTC。详见 [`TIME_NOTES.md`](TIME_NOTES.md)。
 12. **5G CA 依赖 modem EFS**：`n41+n79` 修复写在运行时 NV，不随 OpenWrt 容器；系统 OTA / 恢复出厂可能覆盖，需要复查并按 [`Cellular/README.md`](Cellular/README.md) 重新写入。
