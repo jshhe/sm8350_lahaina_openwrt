@@ -20,6 +20,8 @@
 #include <linux/kernel.h>
 #include <linux/phy.h>
 #include <linux/usb.h>
+#include <linux/usb/quirks.h>
+#include <linux/dma-mapping.h>
 #include <linux/crc32.h>
 #include <linux/if_vlan.h>
 #include <linux/uaccess.h>
@@ -43,7 +45,7 @@
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,4,10) */
 
 /* Version Information */
-#define DRIVER_SUFFIX
+#define DRIVER_SUFFIX "-fix1"
 #define DRIVER_VERSION "v2.22.1"DRIVER_SUFFIX" (2026/06/03)"
 #define DRIVER_AUTHOR "Realtek nic sw <nic_swsd@realtek.com>"
 #define DRIVER_DESC "Realtek RTL8152/RTL8153 Based USB Ethernet Adapters"
@@ -835,6 +837,7 @@ enum rtl_register_content {
 #define RTL8152_RMS		(VLAN_ETH_FRAME_LEN + ETH_FCS_LEN)
 #define RTL8153_RMS		RTL8153_MAX_PACKET
 #define RTL8152_TX_TIMEOUT	(5 * HZ)
+#define RTL8152_TX_EPROTO_LIMIT	8
 #define mtu_to_size(m)		((m) + VLAN_ETH_HLEN + ETH_FCS_LEN)
 #define size_to_mtu(s)		((s) - VLAN_ETH_HLEN - ETH_FCS_LEN)
 
@@ -1074,6 +1077,7 @@ struct r8152 {
 	u64 tx_submit, tx_back;
 
 	atomic_t rx_count;
+	atomic_t tx_eproto_cnt;
 
 	bool eee_en;
 	int intr_interval;
@@ -2433,7 +2437,25 @@ static void write_bulk_callback(struct urb *urb)
 			netif_warn(tp, tx_err, netdev,
 				   "Tx status %d\n", status);
 		stats->tx_errors += agg->skb_num;
+		if (status == -EPROTO) {
+			if (netif_carrier_ok(netdev) &&
+			    test_bit(WORK_ENABLE, &tp->flags) &&
+			    !test_bit(RTL8152_UNPLUG, &tp->flags)) {
+				if (atomic_inc_return(&tp->tx_eproto_cnt) ==
+				    RTL8152_TX_EPROTO_LIMIT) {
+					netif_warn(tp, tx_err, netdev,
+						   "Tx -EPROTO stall (%d), queuing USB reset\n",
+						   RTL8152_TX_EPROTO_LIMIT);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,29)
+					usb_queue_reset_device(tp->intf);
+#endif
+				}
+			} else {
+				atomic_set(&tp->tx_eproto_cnt, 0);
+			}
+		}
 	} else {
+		atomic_set(&tp->tx_eproto_cnt, 0);
 		stats->tx_packets += agg->skb_num;
 		stats->tx_bytes += agg->skb_bytes;
 	}
@@ -2455,6 +2477,9 @@ static void write_bulk_callback(struct urb *urb)
 		return;
 
 	if (test_bit(RTL8152_UNPLUG, &tp->flags))
+		return;
+
+	if (atomic_read(&tp->tx_eproto_cnt) >= RTL8152_TX_EPROTO_LIMIT)
 		return;
 
 	if (!skb_queue_empty_lockless(&tp->tx_queue))
@@ -2495,7 +2520,25 @@ static void write_bulk_sg_callback(struct urb *urb)
 
 	if (status) {
 		stats->tx_errors += agg->skb_num;
+		if (status == -EPROTO) {
+			if (netif_carrier_ok(netdev) &&
+			    test_bit(WORK_ENABLE, &tp->flags) &&
+			    !test_bit(RTL8152_UNPLUG, &tp->flags)) {
+				if (atomic_inc_return(&tp->tx_eproto_cnt) ==
+				    RTL8152_TX_EPROTO_LIMIT) {
+					netif_warn(tp, tx_err, netdev,
+						   "Tx -EPROTO stall (%d), queuing USB reset\n",
+						   RTL8152_TX_EPROTO_LIMIT);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,29)
+					usb_queue_reset_device(tp->intf);
+#endif
+				}
+			} else {
+				atomic_set(&tp->tx_eproto_cnt, 0);
+			}
+		}
 	} else {
+		atomic_set(&tp->tx_eproto_cnt, 0);
 		stats->tx_packets += agg->skb_num;
 		stats->tx_bytes += agg->skb_bytes;
 	}
@@ -2517,6 +2560,9 @@ static void write_bulk_sg_callback(struct urb *urb)
 		return;
 
 	if (test_bit(RTL8152_UNPLUG, &tp->flags))
+		return;
+
+	if (atomic_read(&tp->tx_eproto_cnt) >= RTL8152_TX_EPROTO_LIMIT)
 		return;
 
 	if (!skb_queue_empty_lockless(&tp->tx_queue))
@@ -4948,9 +4994,23 @@ out:
 	return ret;
 }
 
+static bool rtl_lpm_disabled(struct usb_device *udev)
+{
+	if (udev->quirks & USB_QUIRK_NO_LPM)
+		return true;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3,5,0)
+	if (!udev->lpm_capable)
+		return true;
+#endif
+	return false;
+}
+
 static int r8153_u1u2en(struct r8152 *tp, bool enable)
 {
 	u8 u1u2[8];
+
+	if (enable && rtl_lpm_disabled(tp->udev))
+		enable = false;
 
 	if (enable)
 		memset(u1u2, 0xff, sizeof(u1u2));
@@ -4963,6 +5023,9 @@ static int r8153_u1u2en(struct r8152 *tp, bool enable)
 
 static int r8153b_u1u2en(struct r8152 *tp, bool enable)
 {
+	if (enable && rtl_lpm_disabled(tp->udev))
+		enable = false;
+
 	if (enable)
 		return ocp_word_set_bits(tp, MCU_TYPE_USB, USB_LPM_CONFIG,
 					 LPM_U1U2_EN);
@@ -4973,6 +5036,9 @@ static int r8153b_u1u2en(struct r8152 *tp, bool enable)
 
 static int r8153_u2p3en(struct r8152 *tp, bool enable)
 {
+	if (enable && rtl_lpm_disabled(tp->udev))
+		enable = false;
+
 	if (enable)
 		return ocp_word_set_bits(tp, MCU_TYPE_USB, USB_U2P3_CTRL,
 					 U2P3_ENABLE);
@@ -4983,6 +5049,9 @@ static int r8153_u2p3en(struct r8152 *tp, bool enable)
 
 static int r8157_u2p3en(struct r8152 *tp, bool enable)
 {
+	if (enable && rtl_lpm_disabled(tp->udev))
+		enable = false;
+
 	if (enable)
 		return rtl_ip_set_bits(tp, 0xc2c0, BIT(29));
 	else
@@ -13157,6 +13226,7 @@ static int rtl8152_open(struct net_device *netdev)
 
 	netif_carrier_off(netdev);
 	netif_start_queue(netdev);
+	atomic_set(&tp->tx_eproto_cnt, 0);
 	smp_mb__before_atomic();
 	set_bit(WORK_ENABLE, &tp->flags);
 	smp_mb__after_atomic();
@@ -31063,6 +31133,7 @@ static int rtl8152_post_reset(struct usb_interface *intf)
 	if (!netif_running(netdev))
 		return 0;
 
+	atomic_set(&tp->tx_eproto_cnt, 0);
 	smp_mb__before_atomic();
 	set_bit(WORK_ENABLE, &tp->flags);
 	smp_mb__after_atomic();
@@ -31078,6 +31149,10 @@ static int rtl8152_post_reset(struct usb_interface *intf)
 	tasklet_enable(&tp->tx_tl);
 	netif_wake_queue(netdev);
 	usb_submit_urb(tp->intr_urb, GFP_KERNEL);
+
+	if (netif_carrier_ok(netdev) &&
+	    !skb_queue_empty_lockless(&tp->tx_queue))
+		tasklet_schedule(&tp->tx_tl);
 
 	if (!list_empty(&tp->rx_done))
 		napi_schedule(&tp->napi);
@@ -31316,6 +31391,7 @@ static int rtl8152_reset_resume(struct usb_interface *intf)
 {
 	struct r8152 *tp = usb_get_intfdata(intf);
 
+	atomic_set(&tp->tx_eproto_cnt, 0);
 	clear_bit(SELECTIVE_SUSPEND, &tp->flags);
 	rtl_reset_ocp_base(tp);
 	tp->rtl_ops.init(tp);
@@ -33534,6 +33610,9 @@ EXPORT_SYMBOL_GPL(rtl8152_get_version);
 static int rtl_hc_support_sg(struct usb_device *udev)
 {
 	struct device *hc_dev;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,10,0)
+	struct device *sysdev;
+#endif
 	struct pci_dev *pdev;
 	int ret = 0;
 
@@ -33542,6 +33621,25 @@ static int rtl_hc_support_sg(struct usb_device *udev)
 		ret = -ENODEV;
 		goto out;
 	}
+
+	/*
+	 * Disable USB SG when the host controller or DMA sysdev is limited to
+	 * 32-bit DMA (e.g. swiotlb=0 on >4GB RAM, or Linux <5.8 xhci_align_td
+	 * mapping TD bounce buffers through self.controller whose dma_mask is
+	 * unset on platform xhci-plat / dwc3 hosts).
+	 */
+	if (!hc_dev->dma_mask || dma_get_mask(hc_dev) <= DMA_BIT_MASK(32)) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,10,0)
+	sysdev = udev->bus->sysdev;
+	if (sysdev &&
+	    (!sysdev->dma_mask || dma_get_mask(sysdev) <= DMA_BIT_MASK(32))) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+#endif
 
 	if (hc_dev->bus != &pci_bus_type)
 		goto out;
