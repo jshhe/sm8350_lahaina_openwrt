@@ -45,7 +45,7 @@
 #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6,4,10) */
 
 /* Version Information */
-#define DRIVER_SUFFIX "-fix1"
+#define DRIVER_SUFFIX "-fix2"
 #define DRIVER_VERSION "v2.22.1"DRIVER_SUFFIX" (2026/06/03)"
 #define DRIVER_AUTHOR "Realtek nic sw <nic_swsd@realtek.com>"
 #define DRIVER_DESC "Realtek RTL8152/RTL8153 Based USB Ethernet Adapters"
@@ -838,6 +838,7 @@ enum rtl_register_content {
 #define RTL8153_RMS		RTL8153_MAX_PACKET
 #define RTL8152_TX_TIMEOUT	(5 * HZ)
 #define RTL8152_TX_EPROTO_LIMIT	8
+#define RTL8152_RX_EPROTO_LIMIT	16
 #define mtu_to_size(m)		((m) + VLAN_ETH_HLEN + ETH_FCS_LEN)
 #define size_to_mtu(s)		((s) - VLAN_ETH_HLEN - ETH_FCS_LEN)
 
@@ -856,6 +857,7 @@ enum rtl8152_flags {
 	RX_EPROTO,
 	RECOVER_SPEED,
 	DISABLE_EEE_BOTTOM,
+	EPROTO_RESET_QUEUED,
 };
 
 /* Define these values to match your device */
@@ -1078,6 +1080,7 @@ struct r8152 {
 
 	atomic_t rx_count;
 	atomic_t tx_eproto_cnt;
+	atomic_t rx_eproto_cnt;
 
 	bool eee_en;
 	int intr_interval;
@@ -1380,11 +1383,11 @@ int usb_ocp_write(struct r8152 *tp, u16 index, u16 byteen, u16 size, void *data)
 
 static int ocp_read_dword(struct r8152 *tp, u16 type, u16 index, u32 *value)
 {
-	__le32 data;
+	__le32 data = 0;
 	int ret;
 
 	ret = generic_ocp_read(tp, index, sizeof(data), &data, type);
-	WARN_ON_ONCE(ret != sizeof(data));
+	WARN_ON_ONCE(ret >= 0 && ret != sizeof(data));
 
 	*value = __le32_to_cpu(data);
 
@@ -1398,7 +1401,7 @@ static int ocp_write_dword(struct r8152 *tp, u16 type, u16 index, u32 data)
 
 	ret = generic_ocp_write(tp, index, BYTE_EN_DWORD, sizeof(tmp), &tmp,
 				type);
-	WARN_ON_ONCE(ret != sizeof(tmp));
+	WARN_ON_ONCE(ret >= 0 && ret != sizeof(tmp));
 	return ret;
 }
 
@@ -1406,7 +1409,7 @@ static int ocp_read_word(struct r8152 *tp, u16 type, u16 index, u32 *value)
 {
 	u16 byen = BYTE_EN_WORD;
 	u8 shift = index & 2;
-	__le32 tmp;
+	__le32 tmp = 0;
 	u32 data;
 	int ret;
 
@@ -1414,7 +1417,7 @@ static int ocp_read_word(struct r8152 *tp, u16 type, u16 index, u32 *value)
 	byen <<= shift;
 
 	ret = generic_ocp_read(tp, index, sizeof(tmp), &tmp, type | byen);
-	WARN_ON_ONCE(ret != sizeof(tmp));
+	WARN_ON_ONCE(ret >= 0 && ret != sizeof(tmp));
 
 	data = __le32_to_cpu(tmp);
 	data >>= (shift * 8);
@@ -1444,7 +1447,7 @@ static int ocp_write_word(struct r8152 *tp, u16 type, u16 index, u32 data)
 	tmp = __cpu_to_le32(data);
 
 	ret = generic_ocp_write(tp, index, byen, sizeof(tmp), &tmp, type);
-	WARN_ON_ONCE(ret != sizeof(tmp));
+	WARN_ON_ONCE(ret >= 0 && ret != sizeof(tmp));
 
 	return ret;
 }
@@ -1452,14 +1455,14 @@ static int ocp_write_word(struct r8152 *tp, u16 type, u16 index, u32 data)
 static int ocp_read_byte(struct r8152 *tp, u16 type, u16 index, u32 *value)
 {
 	u8 shift = index & 3;
-	__le32 tmp;
+	__le32 tmp = 0;
 	u32 data;
 	int ret;
 
 	index &= ~3;
 
 	ret = generic_ocp_read(tp, index, sizeof(tmp), &tmp, type);
-	WARN_ON_ONCE(ret != sizeof(tmp));
+	WARN_ON_ONCE(ret >= 0 && ret != sizeof(tmp));
 
 	data = __le32_to_cpu(tmp);
 	data >>= (shift * 8);
@@ -1489,7 +1492,7 @@ static int ocp_write_byte(struct r8152 *tp, u16 type, u16 index, u32 data)
 	tmp = __cpu_to_le32(data);
 
 	ret = generic_ocp_write(tp, index, byen, sizeof(tmp), &tmp, type);
-	WARN_ON_ONCE(ret != sizeof(tmp));
+	WARN_ON_ONCE(ret >= 0 && ret != sizeof(tmp));
 
 	return ret;
 }
@@ -2343,6 +2346,21 @@ static inline struct net_device_stats *rtl8152_get_stats(struct net_device *dev)
 #endif
 }
 
+static void rtl_queue_eproto_reset(struct r8152 *tp, const char *src)
+{
+	if (!test_bit(WORK_ENABLE, &tp->flags) ||
+	    test_bit(RTL8152_UNPLUG, &tp->flags))
+		return;
+
+	if (!test_and_set_bit(EPROTO_RESET_QUEUED, &tp->flags)) {
+		netif_warn(tp, drv, tp->netdev,
+			   "%s -EPROTO stall, queuing USB reset\n", src);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,29)
+		usb_queue_reset_device(tp->intf);
+#endif
+	}
+}
+
 static void read_bulk_callback(struct urb *urb)
 {
 	struct net_device *netdev;
@@ -2376,6 +2394,7 @@ static void read_bulk_callback(struct urb *urb)
 
 	switch (status) {
 	case 0:
+		atomic_set(&tp->rx_eproto_cnt, 0);
 		if (urb->actual_length < ETH_ZLEN)
 			break;
 
@@ -2393,6 +2412,13 @@ static void read_bulk_callback(struct urb *urb)
 		spin_lock_irqsave(&tp->rx_lock, flags);
 		list_add_tail(&agg->list, &tp->rx_done);
 		spin_unlock_irqrestore(&tp->rx_lock, flags);
+		if (atomic_inc_return(&tp->rx_eproto_cnt) >=
+		    RTL8152_RX_EPROTO_LIMIT) {
+			rtl_queue_eproto_reset(tp, "Rx");
+			return;
+		}
+		if (test_bit(EPROTO_RESET_QUEUED, &tp->flags))
+			return;
 		set_bit(RX_EPROTO, &tp->flags);
 		schedule_delayed_work(&tp->schedule, 1);
 		return;
@@ -2441,15 +2467,9 @@ static void write_bulk_callback(struct urb *urb)
 			if (netif_carrier_ok(netdev) &&
 			    test_bit(WORK_ENABLE, &tp->flags) &&
 			    !test_bit(RTL8152_UNPLUG, &tp->flags)) {
-				if (atomic_inc_return(&tp->tx_eproto_cnt) ==
-				    RTL8152_TX_EPROTO_LIMIT) {
-					netif_warn(tp, tx_err, netdev,
-						   "Tx -EPROTO stall (%d), queuing USB reset\n",
-						   RTL8152_TX_EPROTO_LIMIT);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,29)
-					usb_queue_reset_device(tp->intf);
-#endif
-				}
+				if (atomic_inc_return(&tp->tx_eproto_cnt) >=
+				    RTL8152_TX_EPROTO_LIMIT)
+					rtl_queue_eproto_reset(tp, "Tx");
 			} else {
 				atomic_set(&tp->tx_eproto_cnt, 0);
 			}
@@ -2479,7 +2499,7 @@ static void write_bulk_callback(struct urb *urb)
 	if (test_bit(RTL8152_UNPLUG, &tp->flags))
 		return;
 
-	if (atomic_read(&tp->tx_eproto_cnt) >= RTL8152_TX_EPROTO_LIMIT)
+	if (test_bit(EPROTO_RESET_QUEUED, &tp->flags))
 		return;
 
 	if (!skb_queue_empty_lockless(&tp->tx_queue))
@@ -2524,15 +2544,9 @@ static void write_bulk_sg_callback(struct urb *urb)
 			if (netif_carrier_ok(netdev) &&
 			    test_bit(WORK_ENABLE, &tp->flags) &&
 			    !test_bit(RTL8152_UNPLUG, &tp->flags)) {
-				if (atomic_inc_return(&tp->tx_eproto_cnt) ==
-				    RTL8152_TX_EPROTO_LIMIT) {
-					netif_warn(tp, tx_err, netdev,
-						   "Tx -EPROTO stall (%d), queuing USB reset\n",
-						   RTL8152_TX_EPROTO_LIMIT);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,29)
-					usb_queue_reset_device(tp->intf);
-#endif
-				}
+				if (atomic_inc_return(&tp->tx_eproto_cnt) >=
+				    RTL8152_TX_EPROTO_LIMIT)
+					rtl_queue_eproto_reset(tp, "Tx");
 			} else {
 				atomic_set(&tp->tx_eproto_cnt, 0);
 			}
@@ -2562,7 +2576,7 @@ static void write_bulk_sg_callback(struct urb *urb)
 	if (test_bit(RTL8152_UNPLUG, &tp->flags))
 		return;
 
-	if (atomic_read(&tp->tx_eproto_cnt) >= RTL8152_TX_EPROTO_LIMIT)
+	if (test_bit(EPROTO_RESET_QUEUED, &tp->flags))
 		return;
 
 	if (!skb_queue_empty_lockless(&tp->tx_queue))
@@ -2594,9 +2608,14 @@ static void intr_callback(struct urb *urb)
 		netif_device_detach(tp->netdev);
 		fallthrough;
 	case -ENOENT:
-	case -EPROTO:
 		netif_info(tp, intr, tp->netdev,
 			   "Stop submitting intr, status %d\n", status);
+		return;
+	case -EPROTO:
+		netif_warn(tp, intr, tp->netdev,
+			   "Stop submitting intr, status %d\n", status);
+		if (netif_carrier_ok(tp->netdev))
+			rtl_queue_eproto_reset(tp, "Intr");
 		return;
 	case -EOVERFLOW:
 		if (net_ratelimit())
@@ -12971,11 +12990,13 @@ static inline void __rtl_work_func(struct r8152 *tp)
 
 	/* don't schedule tasket before linking */
 	if (test_and_clear_bit(SCHEDULE_TASKLET, &tp->flags) &&
-	    netif_carrier_ok(tp->netdev))
+	    netif_carrier_ok(tp->netdev) &&
+	    !test_bit(EPROTO_RESET_QUEUED, &tp->flags))
 		tasklet_schedule(&tp->tx_tl);
 
 	if (test_and_clear_bit(RX_EPROTO, &tp->flags) &&
-	    !list_empty(&tp->rx_done))
+	    !list_empty(&tp->rx_done) &&
+	    !test_bit(EPROTO_RESET_QUEUED, &tp->flags))
 		napi_schedule(&tp->napi);
 
 	mutex_unlock(&tp->control);
@@ -13227,6 +13248,8 @@ static int rtl8152_open(struct net_device *netdev)
 	netif_carrier_off(netdev);
 	netif_start_queue(netdev);
 	atomic_set(&tp->tx_eproto_cnt, 0);
+	atomic_set(&tp->rx_eproto_cnt, 0);
+	clear_bit(EPROTO_RESET_QUEUED, &tp->flags);
 	smp_mb__before_atomic();
 	set_bit(WORK_ENABLE, &tp->flags);
 	smp_mb__after_atomic();
@@ -31130,10 +31153,12 @@ static int rtl8152_post_reset(struct usb_interface *intf)
 	}
 
 	netdev = tp->netdev;
+	atomic_set(&tp->tx_eproto_cnt, 0);
+	atomic_set(&tp->rx_eproto_cnt, 0);
+	clear_bit(EPROTO_RESET_QUEUED, &tp->flags);
 	if (!netif_running(netdev))
 		return 0;
 
-	atomic_set(&tp->tx_eproto_cnt, 0);
 	smp_mb__before_atomic();
 	set_bit(WORK_ENABLE, &tp->flags);
 	smp_mb__after_atomic();
@@ -31392,6 +31417,8 @@ static int rtl8152_reset_resume(struct usb_interface *intf)
 	struct r8152 *tp = usb_get_intfdata(intf);
 
 	atomic_set(&tp->tx_eproto_cnt, 0);
+	atomic_set(&tp->rx_eproto_cnt, 0);
+	clear_bit(EPROTO_RESET_QUEUED, &tp->flags);
 	clear_bit(SELECTIVE_SUSPEND, &tp->flags);
 	rtl_reset_ocp_base(tp);
 	tp->rtl_ops.init(tp);
