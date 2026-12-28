@@ -134,8 +134,9 @@ attach_lan_inplace() {
     v6_net=""
     v6_lan=""
     W=$(find_rmnet_wan)
-    if [ -n "$W" ]; then
-        v6_cidr=$(ip -6 addr show dev "$W" scope global 2>/dev/null | $BB awk '/inet6/ {print $2; exit}')
+    W6="${W#v4-}"
+    if [ -n "$W6" ]; then
+        v6_cidr=$(ip -6 addr show dev "$W6" scope global 2>/dev/null | $BB awk '/inet6/ {print $2; exit}')
         if [ -n "$v6_cidr" ] && [ "${v6_cidr#*/}" = "64" ]; then
             v6_base=$(echo "${v6_cidr%/*}" | cut -d: -f1-4)
             case "$v6_base" in
@@ -143,20 +144,23 @@ attach_lan_inplace() {
                 *)
                     v6_net="${v6_base}::/64"
                     v6_lan="${v6_base}::1"
+                    echo 1 > "/proc/sys/net/ipv6/conf/$W6/forwarding" 2>/dev/null
+                    echo 1 > /proc/sys/net/ipv6/conf/veth-host/forwarding 2>/dev/null
                     ip -6 addr add fe80::1/64 dev veth-host 2>/dev/null
                     $BB nsenter -t "$pid" -n -- ip -6 addr add fe80::2/64 dev veth-owrt 2>/dev/null
                     $BB nsenter -t "$pid" -n -- ip -6 route replace default via fe80::1 dev veth-owrt onlink 2>/dev/null
                     $BB nsenter -t "$pid" -n -- ip -6 addr add "$v6_lan/64" dev eth0 2>/dev/null
                     $BB nsenter -t "$pid" -n -- ip -6 route replace "$v6_net" dev eth0 2>/dev/null
                     ip -6 route replace "$v6_net" via fe80::2 dev veth-host onlink table 200 2>/dev/null
-                    ip -6 rule del iif "$W" lookup 200 2>/dev/null
-                    ip -6 rule add iif "$W" lookup 200 pref 1000
-                    v6_gw=$(ip -6 route show default table "$W" 2>/dev/null | $BB awk '/default/ {for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
+                    ip -6 rule del iif "$W6" lookup 200 2>/dev/null
+                    ip -6 rule add iif "$W6" lookup 200 pref 1000
+                    v6_gw=$(ip -6 route show default table "$W6" 2>/dev/null | $BB awk '/default/ {for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
                     if [ -n "$v6_gw" ]; then
-                        ip -6 route replace default via "$v6_gw" dev "$W" table 201 2>/dev/null
+                        ip -6 route replace default via "$v6_gw" dev "$W6" table 201 2>/dev/null
                         ip -6 rule del from "$v6_net" lookup 201 2>/dev/null
                         ip -6 rule add from "$v6_net" lookup 201 pref 1001
                     fi
+                    LAST_V6_NET="$v6_net"
                     log "in-place IPv6 LAN: $v6_lan/64 on eth0"
                     ;;
             esac
@@ -199,13 +203,97 @@ find_rmnet_wan() {
     return 1
 }
 
+LAST_WAN_IF=""
+LAST_V6_NET=""
+
+# Sync native IPv6 /64 prefix from active 5G WAN into the running container and
+# host policy tables (handles both LAN-only -> 5G attach and 5G redial prefix
+# changes without restarting OpenWrt).
+ensure_wan_v6() {
+    W6="$1"
+    [ -n "$W6" ] || return 0
+    pid=$(cat "$PIDFILE" 2>/dev/null)
+    [ -n "$pid" ] && [ -d "/proc/$pid" ] || return 0
+
+    v6_cidr=$(ip -6 addr show dev "$W6" scope global 2>/dev/null | $BB awk '/inet6/ {print $2; exit}')
+    [ -n "$v6_cidr" ] && [ "${v6_cidr#*/}" = "64" ] || return 0
+    v6_base=$(echo "${v6_cidr%/*}" | cut -d: -f1-4)
+    case "$v6_base" in
+        *::*|'') return 0 ;;
+    esac
+    v6_net="${v6_base}::/64"
+    v6_lan="${v6_base}::1"
+
+    echo 1 > "/proc/sys/net/ipv6/conf/$W6/forwarding" 2>/dev/null
+    echo 1 > /proc/sys/net/ipv6/conf/veth-host/forwarding 2>/dev/null
+
+    prefix_changed=0
+    if [ "$v6_net" != "$LAST_V6_NET" ]; then
+        prefix_changed=1
+        if [ -n "$LAST_V6_NET" ]; then
+            ip -6 route del "$LAST_V6_NET" table 200 2>/dev/null
+            ip -6 rule del from "$LAST_V6_NET" lookup 201 2>/dev/null
+            old_lan="${LAST_V6_NET%/64}1"
+            if $BB nsenter -t "$pid" -n ip link show eth0 >/dev/null 2>&1; then
+                $BB nsenter -t "$pid" -n -- ip -6 addr del "$old_lan/64" dev eth0 2>/dev/null
+                $BB nsenter -t "$pid" -n -- ip -6 route del "$LAST_V6_NET" dev eth0 2>/dev/null
+            fi
+        fi
+    fi
+
+    need_apply=$prefix_changed
+    if [ "$need_apply" = "0" ]; then
+        ip -6 route show table 200 2>/dev/null | grep -q "$v6_net" || need_apply=1
+        if $BB nsenter -t "$pid" -n ip link show eth0 >/dev/null 2>&1; then
+            $BB nsenter -t "$pid" -n ip -6 addr show dev eth0 scope global 2>/dev/null | grep -q "$v6_lan" || need_apply=1
+        fi
+    fi
+    [ "$need_apply" = "1" ] || return 0
+
+    ip -6 addr add fe80::1/64 dev veth-host 2>/dev/null
+    $BB nsenter -t "$pid" -n -- ip -6 addr add fe80::2/64 dev veth-owrt 2>/dev/null
+    $BB nsenter -t "$pid" -n -- ip -6 route replace default via fe80::1 dev veth-owrt onlink 2>/dev/null
+    if $BB nsenter -t "$pid" -n ip link show eth0 >/dev/null 2>&1; then
+        $BB nsenter -t "$pid" -n -- ip -6 addr add "$v6_lan/64" dev eth0 2>/dev/null
+        $BB nsenter -t "$pid" -n -- ip -6 route replace "$v6_net" dev eth0 2>/dev/null
+    fi
+    ip -6 route replace "$v6_net" via fe80::2 dev veth-host onlink table 200 2>/dev/null
+    ip -6 rule del pref 1000 2>/dev/null
+    ip -6 rule add iif "$W6" lookup 200 pref 1000
+    v6_gw=$(ip -6 route show default table "$W6" 2>/dev/null | $BB awk '/default/ {for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
+    if [ -n "$v6_gw" ]; then
+        ip -6 route replace default via "$v6_gw" dev "$W6" table 201 2>/dev/null
+        ip -6 rule del pref 1001 2>/dev/null
+        ip -6 rule add from "$v6_net" lookup 201 pref 1001
+    fi
+
+    if [ "$prefix_changed" = "1" ]; then
+        $BB nsenter -t "$pid" -m -u -n -p -- /system/bin/chroot /data/openwrt/rootfs /bin/sh -c \
+            'export PATH=/usr/sbin:/usr/bin:/sbin:/bin; /etc/init.d/odhcpd restart' >/dev/null 2>&1
+        ip -6 addr add fe80::1/64 dev veth-host 2>/dev/null
+        $BB nsenter -t "$pid" -n -- ip -6 addr add fe80::2/64 dev veth-owrt 2>/dev/null
+        $BB nsenter -t "$pid" -n -- ip -6 route replace default via fe80::1 dev veth-owrt onlink 2>/dev/null
+        if $BB nsenter -t "$pid" -n ip link show eth0 >/dev/null 2>&1; then
+            $BB nsenter -t "$pid" -n -- ip -6 addr add "$v6_lan/64" dev eth0 2>/dev/null
+            $BB nsenter -t "$pid" -n -- ip -6 route replace "$v6_net" dev eth0 2>/dev/null
+        fi
+        ip -6 route replace "$v6_net" via fe80::2 dev veth-host onlink table 200 2>/dev/null
+        LAST_V6_NET="$v6_net"
+        log "5G IPv6 LAN attached/refreshed: $v6_lan/64 (wan=$W6)"
+    fi
+}
+
 # Android's netd resets ip_forward and the policy rules when the network
-# changes (hotspot off, USB NIC plug, 5G reconnect).  Re-assert them.
+# changes (hotspot off, USB NIC plug, 5G reconnect).  Re-assert them, and
+# auto-attach 5G IPv4/IPv6 WAN when a SIM/5G link arrives after LAN-only boot.
 ensure_wan() {
     [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" = "1" ] || echo 1 > /proc/sys/net/ipv4/ip_forward
     [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)" = "1" ] || echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
 
-    ip route show table 100 2>/dev/null | grep -q '10.200.1.0/30' || ip route replace 10.200.1.0/30 dev veth-host table 100
+    if ip link show veth-host >/dev/null 2>&1; then
+        ip route show table 100 2>/dev/null | grep -q '10.200.1.0/30' || ip route replace 10.200.1.0/30 dev veth-host table 100
+        ip rule | grep -q 'to 10.200.1.0/30 lookup main' || ip rule add to 10.200.1.0/30 lookup main pref 90
+    fi
 
     W=$(ip route show table 100 2>/dev/null | $BB awk '/^default/ {for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')
     case "$W" in
@@ -219,8 +307,14 @@ ensure_wan() {
     fi
     case "$W" in
         rmnet*|v4-rmnet*)
+            echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null
+            echo 0 > /proc/sys/net/ipv4/conf/veth-host/rp_filter 2>/dev/null
+            echo 0 > "/proc/sys/net/ipv4/conf/$W/rp_filter" 2>/dev/null
+
+            W_TBL="${W#v4-}"
             G=$(ip route get 8.8.8.8 oif "$W" 2>/dev/null | $BB awk '{for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
             [ -n "$G" ] || G=$(ip route show table "$W" 2>/dev/null | $BB awk '/^default/ {for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
+            [ -n "$G" ] || G=$(ip route show table "$W_TBL" 2>/dev/null | $BB awk '/^default/ {for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
             if [ -n "$G" ]; then
                 ip route replace default via "$G" dev "$W" table 100
             else
@@ -240,6 +334,15 @@ ensure_wan() {
                 || $IPT -I FORWARD -i veth-host -o "$W" -j ACCEPT 2>/dev/null
             $IPT -S FORWARD 2>/dev/null | grep -q -- "-i $W -o veth-host.*RELATED,ESTABLISHED.*ACCEPT" \
                 || $IPT -I FORWARD -i "$W" -o veth-host -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+
+            if [ "$W" != "$LAST_WAN_IF" ]; then
+                LAST_WAN_IF="$W"
+                log "5G WAN attached/updated: $W (gw=${G:-direct})"
+            fi
+            ensure_wan_v6 "$W_TBL"
+            ;;
+        *)
+            LAST_WAN_IF=""
             ;;
     esac
 }
@@ -264,21 +367,30 @@ else
         /system/bin/sh /data/openwrt/scripts/05_headless_power_control.sh > /data/openwrt/logs/power.log 2>&1
     fi
 
-    # Wait for 5G data.  After a cold boot the modem/PDN can take over two minutes,
-    # and Wi-Fi may already be the system default route, so poll rmnet explicitly.
-    i=0
+    # Give 5G data a brief head start only when a SIM is physically present;
+    # otherwise boot straight into LAN-only mode so eth0 DHCP and LuCI are
+    # ready immediately and ensure_wan() attaches 5G automatically later.
     IF=""
-    while [ $i -lt 90 ]; do
-        IF=$(find_rmnet_wan)
-        [ -n "$IF" ] && break
-        sleep 2
-        i=$((i+1))
-    done
-    log "WAN interface: ${IF:-none}"
+    SIM_STATE=$(getprop gsm.sim.state 2>/dev/null)
+    case "$SIM_STATE" in
+        ABSENT|ABSENT,ABSENT|NOT_READY|NOT_READY,NOT_READY|'')
+            IF=$(find_rmnet_wan)
+            ;;
+        *)
+            i=0
+            while [ $i -lt 15 ]; do
+                IF=$(find_rmnet_wan)
+                [ -n "$IF" ] && break
+                sleep 2
+                i=$((i+1))
+            done
+            ;;
+    esac
+    log "WAN interface: ${IF:-none} (sim=${SIM_STATE:-unknown})"
 
-    # Wait for the USB LAN NIC so the container gets its LAN port on first start.
+    # Wait briefly for the USB LAN NIC so the container gets its LAN port on first start.
     i=0
-    while ! host_has_lan && [ $i -lt 15 ]; do
+    while ! host_has_lan && [ $i -lt 10 ]; do
         sleep 2
         i=$((i+1))
     done
@@ -294,8 +406,8 @@ else
     ensure_wan
 fi
 
-# Watchdog: fast 5s liveness + USB LAN hot-attach loop; heavier WAN/fw/power
-# checks run every 6th tick (30s) to keep CPU/battery overhead minimal.
+# Watchdog: fast 5s liveness + USB LAN hot-attach (+ fast 5s WAN attach while
+# waiting in LAN-only mode); heavier WAN/fw/power checks run every 6th tick (30s).
 # Create /data/openwrt/disable_autorun to pause.
 TICK=0
 while true; do
@@ -303,8 +415,10 @@ while true; do
     [ -f "$DISABLE_FLAG" ] && continue
     TICK=$((TICK + 1))
 
-    if [ $((TICK % 6)) -eq 0 ]; then
+    if [ $((TICK % 6)) -eq 0 ] || [ -z "$LAST_WAN_IF" ]; then
         ensure_wan
+    fi
+    if [ $((TICK % 6)) -eq 0 ]; then
         [ -f /data/openwrt/scripts/service_power_guard.sh ] && /system/bin/sh /data/openwrt/scripts/service_power_guard.sh
     fi
 

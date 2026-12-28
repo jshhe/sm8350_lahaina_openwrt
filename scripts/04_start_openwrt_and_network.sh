@@ -211,6 +211,9 @@ cleanup_old_container
 # Pick the interface that actually carries the default IPv4 route.
 # The active 5G PDN is not fixed: it may be rmnet_data0, rmnet_data1,
 # rmnet_data2, etc. depending on the carrier/SIM state.
+# If no SIM is inserted or 5G is not up yet, start OpenWrt in LAN-only mode
+# (eth0 DHCP + LuCI ready) so service_openwrt_autorun.sh can auto-attach 5G
+# IPv4/IPv6 WAN later via ensure_wan().
 RMNET_IF=$(ip route get 8.8.8.8 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')
 case "$RMNET_IF" in
     rmnet*|v4-rmnet*) ;;
@@ -218,16 +221,25 @@ case "$RMNET_IF" in
         RMNET_IF=$(find_rmnet_wan)
         ;;
 esac
-# The PDN can flap while Android reconnects; give it a short grace period.
+# Give the modem a short grace period only when a SIM is physically present.
 if [ -z "$RMNET_IF" ]; then
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-        RMNET_IF=$(find_rmnet_wan)
-        [ -n "$RMNET_IF" ] && break
-        sleep 2
-    done
+    SIM_STATE=$(getprop gsm.sim.state 2>/dev/null)
+    case "$SIM_STATE" in
+        ABSENT|ABSENT,ABSENT|NOT_READY|NOT_READY,NOT_READY|'') ;;
+        *)
+            for i in 1 2 3 4 5; do
+                RMNET_IF=$(find_rmnet_wan)
+                [ -n "$RMNET_IF" ] && break
+                sleep 2
+            done
+            ;;
+    esac
 fi
-[ -n "$RMNET_IF" ] || { log "ERROR: no active rmnet interface; enable mobile data and disable Wi-Fi"; exit 1; }
-log "5G WAN (IPv4): $RMNET_IF"
+if [ -n "$RMNET_IF" ]; then
+    log "5G WAN (IPv4): $RMNET_IF"
+else
+    log "WARN: no active rmnet interface (sim=${SIM_STATE:-unknown}); starting in LAN-only mode (WAN will auto-attach when 5G comes up)"
+fi
 
 # ------------------------------------------------------------------------------
 # Native IPv6 prefix detection. We share the carrier /64 with the LAN (same as
@@ -238,7 +250,10 @@ log "5G WAN (IPv4): $RMNET_IF"
 V6_CIDR=""
 V6_NET=""
 V6_LAN_ADDR=""
-V6_CIDR=$(ip -6 addr show dev "$RMNET_IF" scope global 2>/dev/null | awk '/inet6/ {print $2; exit}')
+RMNET_V6_IF="${RMNET_IF#v4-}"
+if [ -n "$RMNET_V6_IF" ]; then
+    V6_CIDR=$(ip -6 addr show dev "$RMNET_V6_IF" scope global 2>/dev/null | awk '/inet6/ {print $2; exit}')
+fi
 if [ -n "$V6_CIDR" ]; then
     V6_PLEN=${V6_CIDR#*/}
     V6_ADDR=${V6_CIDR%/*}
@@ -250,7 +265,11 @@ if [ -n "$V6_CIDR" ]; then
         esac
     fi
 fi
-[ -n "$V6_NET" ] && log "Native IPv6 prefix: $V6_NET (no NAT66)" || log "WARN: no global /64 on $RMNET_IF; IPv6 LAN disabled"
+if [ -n "$V6_NET" ]; then
+    log "Native IPv6 prefix: $V6_NET (no NAT66)"
+elif [ -n "$RMNET_IF" ]; then
+    log "WARN: no global /64 on $RMNET_V6_IF; IPv6 LAN disabled"
+fi
 
 # ------------------------------------------------------------------------------
 # Find the USB NIC (standard USB-PD docks enumerate eth0 natively).
@@ -422,14 +441,14 @@ echo 1 > /proc/sys/net/ipv4/ip_forward
 echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
 echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null
 echo 0 > "/proc/sys/net/ipv4/conf/$VETH_HOST/rp_filter" 2>/dev/null
-echo 0 > "/proc/sys/net/ipv4/conf/$RMNET_IF/rp_filter" 2>/dev/null
+[ -n "$RMNET_IF" ] && echo 0 > "/proc/sys/net/ipv4/conf/$RMNET_IF/rp_filter" 2>/dev/null
 
 # Native IPv6 forwarding: packets arriving from the 5G interface for the LAN /64
 # go to veth-host (table 200), not back out the 5G interface. Packets to the
 # host's own address in the /64 are caught by the local table (rule 0) first.
-if [ -n "$V6_NET" ]; then
+if [ -n "$V6_NET" ] && [ -n "$RMNET_V6_IF" ]; then
     echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
-    echo 1 > "/proc/sys/net/ipv6/conf/$RMNET_IF/forwarding" 2>/dev/null
+    echo 1 > "/proc/sys/net/ipv6/conf/$RMNET_V6_IF/forwarding" 2>/dev/null
     echo 1 > "/proc/sys/net/ipv6/conf/$VETH_HOST/forwarding" 2>/dev/null
     ip -6 addr add fe80::1/64 dev "$VETH_HOST" 2>/dev/null
     # Give the container side its link-local address before installing the
@@ -456,14 +475,14 @@ if [ -n "$V6_NET" ]; then
     # Android does not try to resolve LAN hosts via NDP on veth-host.
     ip -6 route replace "$V6_NET" via fe80::2 dev "$VETH_HOST" onlink table 200 2>/dev/null \
         || log "WARN: could not add IPv6 route table 200"
-    ip -6 rule del iif "$RMNET_IF" lookup 200 2>/dev/null
-    ip -6 rule add iif "$RMNET_IF" lookup 200 pref 1000
+    ip -6 rule del iif "$RMNET_V6_IF" lookup 200 2>/dev/null
+    ip -6 rule add iif "$RMNET_V6_IF" lookup 200 pref 1000
 
     # Keep container/LAN IPv6 on the 5G link even if Wi-Fi is still the
     # default route (we use Wi-Fi for adb while testing).
-    V6_GW=$(ip -6 route show default table "$RMNET_IF" 2>/dev/null | awk '/default/ {for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
+    V6_GW=$(ip -6 route show default table "$RMNET_V6_IF" 2>/dev/null | awk '/default/ {for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
     if [ -n "$V6_GW" ]; then
-        ip -6 route replace default via "$V6_GW" dev "$RMNET_IF" table 201 2>/dev/null
+        ip -6 route replace default via "$V6_GW" dev "$RMNET_V6_IF" table 201 2>/dev/null
         ip -6 rule del from "$V6_NET" lookup 201 2>/dev/null
         ip -6 rule add from "$V6_NET" lookup 201 pref 1001
     fi
@@ -472,62 +491,65 @@ if [ -n "$V6_NET" ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# Build a dedicated IPv4 table for the 5G WAN.  Android's per-network tables
-# are normally named after the interface on this build, but we still fall back
-# to route lookup / default-device probing.
+# Host-to-container routing (always needed for LuCI http://10.200.1.2/ even in
+# LAN-only mode without a SIM card) + dedicated IPv4 table/NAT when 5G is up.
 # ------------------------------------------------------------------------------
-RMNET_GW=$(ip route get 8.8.8.8 oif "$RMNET_IF" 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
-if [ -z "$RMNET_GW" ]; then
-    RMNET_GW=$(ip route show table "$RMNET_IF" 2>/dev/null | awk '/^default/ {for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
-fi
-if [ -z "$RMNET_GW" ]; then
-    RMNET_GW=$(ip route show default dev "$RMNET_IF" 2>/dev/null | awk '/^default/ {for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
-fi
-if [ -n "$RMNET_GW" ]; then
-    ip route replace default via "$RMNET_GW" dev "$RMNET_IF" table "$TABLE_ID"
-else
-    ip route replace default dev "$RMNET_IF" table "$TABLE_ID"
-fi
 # Keep the veth subnet on-link inside table 100; otherwise locally generated
 # replies to the container (source 10.200.1.1) follow the 5G default route.
 ip route replace "$HOST_NET" dev "$VETH_HOST" table "$TABLE_ID"
-
-ip rule del pref 100 2>/dev/null
-ip rule del pref 101 2>/dev/null
-ip rule add from "$HOST_NET" lookup "$TABLE_ID" pref 100
-ip rule add iif "$RMNET_IF" to "$HOST_NET" lookup main pref 101
 # Host-originated traffic to the container's veth subnet must use the main
-# table's on-link route instead of the 5G default.  Needed for phone-browser
+# table's on-link route instead of Wi-Fi/5G defaults.  Needed for phone-browser
 # LuCI at http://10.200.1.2/ and for host-side SSH to the container.
 ip rule del pref 90 2>/dev/null
 ip rule add to "$HOST_NET" lookup main pref 90
 
-# IPv6: configured in the host-forwarding block above via native /64 sharing.
-# Do not add NAT66 here.
+if [ -n "$RMNET_IF" ]; then
+    RMNET_TBL="${RMNET_IF#v4-}"
+    RMNET_GW=$(ip route get 8.8.8.8 oif "$RMNET_IF" 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
+    if [ -z "$RMNET_GW" ]; then
+        RMNET_GW=$(ip route show table "$RMNET_IF" 2>/dev/null | awk '/^default/ {for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
+    fi
+    if [ -z "$RMNET_GW" ]; then
+        RMNET_GW=$(ip route show table "$RMNET_TBL" 2>/dev/null | awk '/^default/ {for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
+    fi
+    if [ -z "$RMNET_GW" ]; then
+        RMNET_GW=$(ip route show default dev "$RMNET_IF" 2>/dev/null | awk '/^default/ {for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}')
+    fi
+    if [ -n "$RMNET_GW" ]; then
+        ip route replace default via "$RMNET_GW" dev "$RMNET_IF" table "$TABLE_ID"
+    else
+        ip route replace default dev "$RMNET_IF" table "$TABLE_ID"
+    fi
 
-# ------------------------------------------------------------------------------
-# Host NAT. Stock kernel has no nftables; prefer iptables-legacy.
-# ------------------------------------------------------------------------------
-IPT="iptables"
-if command -v iptables-legacy >/dev/null 2>&1; then
-    IPT="iptables-legacy"
-fi
-if ! $IPT -t nat -L >/dev/null 2>&1; then
+    ip rule del pref 100 2>/dev/null
+    ip rule del pref 101 2>/dev/null
+    ip rule add from "$HOST_NET" lookup "$TABLE_ID" pref 100
+    ip rule add iif "$RMNET_IF" to "$HOST_NET" lookup main pref 101
+
+    # Host NAT. Stock kernel has no nftables; prefer iptables-legacy.
+    IPT="iptables"
     if command -v iptables-legacy >/dev/null 2>&1; then
         IPT="iptables-legacy"
-    else
-        log "ERROR: no working iptables binary"
-        exit 1
     fi
-fi
-log "iptables: $IPT"
+    if ! $IPT -t nat -L >/dev/null 2>&1; then
+        if command -v iptables-legacy >/dev/null 2>&1; then
+            IPT="iptables-legacy"
+        else
+            log "ERROR: no working iptables binary"
+            exit 1
+        fi
+    fi
+    log "iptables: $IPT"
 
-$IPT -t nat -D POSTROUTING -s "$HOST_NET" -o "$RMNET_IF" -j MASQUERADE 2>/dev/null
-$IPT -t nat -I POSTROUTING -s "$HOST_NET" -o "$RMNET_IF" -j MASQUERADE
-$IPT -D FORWARD -i "$VETH_HOST" -o "$RMNET_IF" -j ACCEPT 2>/dev/null
-$IPT -I FORWARD -i "$VETH_HOST" -o "$RMNET_IF" -j ACCEPT
-$IPT -D FORWARD -i "$RMNET_IF" -o "$VETH_HOST" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
-$IPT -I FORWARD -i "$RMNET_IF" -o "$VETH_HOST" -m state --state RELATED,ESTABLISHED -j ACCEPT
+    $IPT -t nat -D POSTROUTING -s "$HOST_NET" -o "$RMNET_IF" -j MASQUERADE 2>/dev/null
+    $IPT -t nat -I POSTROUTING -s "$HOST_NET" -o "$RMNET_IF" -j MASQUERADE
+    $IPT -D FORWARD -i "$VETH_HOST" -o "$RMNET_IF" -j ACCEPT 2>/dev/null
+    $IPT -I FORWARD -i "$VETH_HOST" -o "$RMNET_IF" -j ACCEPT
+    $IPT -D FORWARD -i "$RMNET_IF" -o "$VETH_HOST" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+    $IPT -I FORWARD -i "$RMNET_IF" -o "$VETH_HOST" -m state --state RELATED,ESTABLISHED -j ACCEPT
+else
+    log "LAN-only mode: skipped 5G WAN routing/NAT until rmnet is active"
+fi
 
 # IPv6 NAT66 is deliberately NOT used.
 # The phone is a single UE; if the carrier gives a /64, the correct approach is
@@ -574,6 +596,6 @@ fi
 owrt_exec "mount --bind /dev/null /dev/rtc0 2>/dev/null; mount --bind /dev/null /dev/rtc 2>/dev/null"
 
 log "OpenWrt started."
-log "  LAN: http://192.168.2.1"
-log "  WAN: $RMNET_IF (IPv4)"
+log "  LAN: http://192.168.2.1 (Host UI: http://10.200.1.2)"
+log "  WAN: ${RMNET_IF:-none (LAN-only; waiting for 5G)} (IPv4)"
 log "  IPv6: ${V6_NET:-disabled} (native /64, no NAT66)"
