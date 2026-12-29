@@ -65,7 +65,6 @@ adb reboot
 ```bash
 adb shell su -c "tail -50 /data/openwrt/logs/autorun.log"
 adb shell su -c "tail -50 /data/openwrt/logs/init.log"
-adb shell su -c "tail -20 /data/openwrt/logs/power_guard.log"
 ```
 
 ### 2.3 时间被改回 1970
@@ -118,7 +117,11 @@ adb shell su -c "rm -f /data/openwrt/disable_autorun"
   ```bash
   adb shell su -c "P=\$(cat /data/openwrt/run/container.pid); /data/adb/magisk/busybox nsenter -t \$P -m -u -n -p -- /system/bin/chroot /data/openwrt/rootfs /bin/sh -c 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin; iptables -t nat -S zone_wan_postrouting; iptables -S zone_wan_input'"
   ```
-- **拓展坞热插拔或供电切换后 `eth0` 未立即出现**：5 秒看门狗检测到宿主出现 `eth0` 后会自动执行 `attach_lan_inplace()` 原地热挂进 OpenWrt netns（不重启 `procd`、不断 `10.200.1.2`；仅在失败时回退 `04` 重启）。若大流量偶发 USB 3.0 链路抖动，`r8152 v2.22.1-fix2` 会在 150 ms–2 秒内自动完成 USB 复位；24/7 长期部署推荐搭配 **5V 固定供电充电头** 消除 9V PD 纹波干扰。
+- **拓展坞热插拔或供电切换后 `eth0` 未立即出现**：5 秒看门狗检测到宿主出现 `eth0` 后会自动执行 `attach_lan_inplace()` 原地热挂进 OpenWrt netns（不重启 `procd`、不断 `10.200.1.2`，并自动重新执行 `tune_net_perf()`；仅在失败时回退 `04` 重启）。若大流量偶发 USB 3.0 链路抖动，`r8152 v2.22.1-fix2` 会在 150 ms–2 秒内自动完成 USB 复位；24/7 长期部署推荐搭配 **5V 固定供电充电头** 消除 9V PD 纹波干扰。
+- **双向吞吐异常或需临时还原 `msm_irqbalance.conf`**：看门狗每 30 秒会自动幂等维护 USB3 xHCI GICv3 hwirq 豁免、A78 `core_ctl` 防隔离、`IRQ → cpu4`、RPS/RFS 与容器 `tcp_rmem`。如需无痕还原原厂 `/vendor/etc/msm_irqbalance.conf`（仅内存 bind-mount，重启自动还原）：
+  ```bash
+  adb shell su -c "stop vendor.msm_irqbalance; umount /vendor/etc/msm_irqbalance.conf; start vendor.msm_irqbalance"
+  ```
 - **ColorOS 14 OTA 拦截回退（如需恢复系统更新检查）**：
   ```bash
   adb shell su -c "pm enable com.oplus.ota; pm enable com.oplus.upgradeguide; pm enable com.oplus.sau"

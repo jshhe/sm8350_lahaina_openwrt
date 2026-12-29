@@ -2,11 +2,12 @@
 
 本文档记录当前固件的完整落地流程：**自定义 KABI 安全内核 → 刷入 boot → 部署 OpenWrt 21.02.7 容器 → 网络/自启 → 验证**。
 
-> **当前基线（2026-12-28）**
-> - Android：OOS/ColorOS 14 `LE2120_14.0.0.1901`，Magisk 31.1（`31.1:MAGISK:R`）
+> **当前基线（2026-12-29）**
+> - Android：OOS/ColorOS 14 `LE2120_14.0.0.1901`，Magisk 31.1（`31.1:MAGISK:R`），保留原厂全核全频（`online=0-7`）与正常充电策略
 > - 内核：`5.4.254-qgki-gd2a1055adeb0`（`#1 SMP PREEMPT Mon Dec 28 13:22:48 UTC 2026`），GitHub Actions build `52303125614`（run9），**纯净 OnePlus 原厂树**（已移除 `fix_oplus_warp_probe.patch`）+ 内置 **`r8152 v2.22.1-fix2`**（LPM 拦截 / 32-bit xHCI SG DMA 保护 / TX+RX+Intr 统一 `-EPROTO` 自愈）
 > - KABI：1,607 / 1,607 符号 CRC 匹配（开机实载 61 个原厂模块，`fps_hal=running`）
 > - OpenWrt：21.02.7 `armvirt/64`（`fw3` + `iptables-legacy`）
+> - 网络性能：`tune_net_perf()`（USB3 GICv3 hwirq 精准豁免 `msm_irqbalance` + A78 `core_ctl` 防隔离 + IRQ→`cpu4` + RPS/RFS `cpu5,6` + 容器 `tcp_rmem`），60s 全双工实测 **1,765 Mbps 均速 / 峰值 1,804 Mbps**、**0.0000% IRQ 漂移**、满载 ping `5–8 ms`（均值 `6 ms`）
 > - `Image`：48,417,280 字节，SHA256 `abd8bab4753fc8bb82964b23aad54c82bf127fc3f6581e73ab7f8ce37ab5c9ca`
 > - 当前 boot：`artifacts/kernel_run9/new-boot-custom-v7-magisk31.1.img`（201,326,592 字节，SHA256 `4fe194accf6400497ab8041543888f3771bca5a62de3aed0f5f57f6f4c650efa`）
 >
@@ -252,20 +253,16 @@ adb shell ls -l /dev/goodix_fp
 adb push openwrt_rootfs\openwrt-21.02.7-armvirt-64-default-rootfs.tar.gz /data/local/tmp/
 adb push scripts\03_setup_openwrt_rootfs.sh /data/local/tmp/03_setup_openwrt_rootfs.sh
 adb push scripts\04_start_openwrt_and_network.sh /data/local/tmp/04_start_openwrt_and_network.sh
-adb push scripts\05b_cpu_charge_guard.sh /data/local/tmp/05b_cpu_charge_guard.sh
 adb push scripts\05_headless_power_control.sh /data/local/tmp/05_headless_power_control.sh
 adb push service_openwrt_autorun.sh /data/local/tmp/service_openwrt_autorun.sh
-adb push service_power_guard.sh /data/local/tmp/service_power_guard.sh
 
 # 2) 归位到唯一目录
 adb shell su -c "mkdir -p /data/openwrt/scripts /data/openwrt/packages /data/openwrt/images /data/openwrt/run /data/openwrt/logs"
 adb shell su -c "mv /data/local/tmp/openwrt-21.02.7-armvirt-64-default-rootfs.tar.gz /data/openwrt/images/"
 adb shell su -c "mv /data/local/tmp/03_setup_openwrt_rootfs.sh /data/openwrt/scripts/"
 adb shell su -c "mv /data/local/tmp/04_start_openwrt_and_network.sh /data/openwrt/scripts/"
-adb shell su -c "mv /data/local/tmp/05b_cpu_charge_guard.sh /data/openwrt/scripts/"
 adb shell su -c "mv /data/local/tmp/05_headless_power_control.sh /data/openwrt/scripts/"
 adb shell su -c "mv /data/local/tmp/service_openwrt_autorun.sh /data/openwrt/scripts/"
-adb shell su -c "mv /data/local/tmp/service_power_guard.sh /data/openwrt/scripts/"
 adb shell su -c "chmod 755 /data/openwrt/scripts/*.sh"
 
 # 3) 唯一 Magisk 入口（必须清掉 Magisk BusyBox ash 的 ASH_STANDALONE，交给 /system/bin/sh）
@@ -330,6 +327,12 @@ default via <5G网关> dev <rmnet>        # 5G 默认
     - 宿主 table 201：5G IPv6 默认；rule `from <prefix> lookup 201 pref 1001`；
     - 容器内 `odhcpd` 发 RA，客户端 SLAAC。
 12. 在 `netifd` / IPv6 全部稳定后，于 `04` 末尾重启 `/etc/init.d/firewall` 并校验 `zone_wan_postrouting`（`MASQUERADE`）与 `zone_wan_input`（`Allow-Host-UI`），不完整则重试一次。
+13. 调用幂等 `tune_net_perf()` 完成 USB3 中断与双向千兆网络调优：
+    - 从 `/proc/interrupts`（`xhci-hcd:usb|dwc3`）动态提取 USB3 xHCI `virq` 与 GICv3 `hwirq`（不硬编码中断号）；
+    - 仅在配置缺项时将 `hwirq` 追加到 `/data/openwrt/run/msm_irqbalance.conf`，赋予 `u:object_r:vendor_configs_file:s0` SELinux 标签，经 `/proc/mounts` 防叠加检查后 bind-mount 到 `/vendor/etc/msm_irqbalance.conf` 并重启 `vendor.msm_irqbalance`；
+    - 设置 `/sys/devices/system/cpu/cpu4/core_ctl/{max_cpus,min_cpus}=3` 解除 ColorOS 熄屏对 A78 核群的隔离，并将 USB3 xHCI `virq` 绑核至 A78 `cpu4`（`smp_affinity=10`）；
+    - 在 `veth-host`、容器 `veth-owrt` 与容器 `eth0` 上启用 RPS/RFS（`rps_cpus=60` 指向 A78 `cpu5,6`，`rps_flow_cnt=4096`，`rps_sock_flow_entries=32768`，`flow_limit_cpu_bitmap=60`，`netdev_budget=600`，`netdev_max_backlog=2000`）；
+    - 仅在容器 netns 内设置 `net.ipv4.tcp_rmem="4096 131072 524288"`（保持 Android 宿主 5G WAN 的 `524288 1048576 8808040` 不变），消除千兆 LAN 40–55 ms bufferbloat；保持 `ethtool -C eth0 rx-usecs=15` 与 BQL `limit_min=0` 不变。
 
 补充的可靠性措施：
 
@@ -362,18 +365,18 @@ exec /system/bin/sh /data/openwrt/scripts/service_openwrt_autorun.sh
 
 自启脚本会：
 
-1. 单例 PID 锁（`/data/openwrt/run/autorun.pid`）防重复启动；先等 `sys.boot_completed=1`（最多 180 秒），再以 `/system/bin/sh` 启动电源守护（`cpu7` 离线、50–60% 停充），避免开机早期动电源节点触发 Magisk 安全模式；
+1. 单例 PID 锁（`/data/openwrt/run/autorun.pid`）防重复启动；先等 `sys.boot_completed=1`（最多 180 秒）再启动 OpenWrt 容器，避免开机早期触发 Magisk 安全模式（系统保持原厂全核在线与正常充电策略）；
 2. 探测 SIM 状态（`gsm.sim.state`）：有卡时等 5G 活跃路由（最多 180 秒）；无卡时立即跳过等待进入 **LAN-only 启动**；
-3. 等 USB 网卡（`eth0`/`usb0`/`eth1`，最多 30 秒，由标准 USB-PD 扩展坞原生握手 USB 3.0）；
-4. 容器没跑就以 `/system/bin/sh` 执行 `04`；
+3. 容器未运行时先短等 USB 网卡（`eth0`/`usb0`/`eth1`，最多 20 秒，由标准 USB-PD 扩展坞原生握手 USB 3.0；若容器已在运行则跳过等待，避免热重启自启脚本卡顿），再以 `/system/bin/sh` 执行 `04`；
+4. 首次启动或跳过后执行 `ensure_wan` 与 `tune_net_perf()`；
 5. **快速 5 秒看门狗 + 30 秒周期检查（每第 6 拍）**：
    - 每 **5 秒**：
      - 检查容器存活，挂了立即重跑 `04`；
-     - 检测到宿主出现 USB 网卡（`host_has_lan`）时，优先调用 **`attach_lan_inplace()` 原地热挂**：直接把网卡移入运行中容器 netns（不重启 `procd`、不断 `10.200.1.2`），配置 `eth0` IPv4 + 重配运营商原生 IPv6 `/64` + 宿主 `table 200`（`via fe80::2 onlink`）+ 重启 `dnsmasq`/`odhcpd` + 校验 `fw3`；仅在原地热挂失败时回退完整 `04` 重启；
+     - 检测到宿主出现 USB 网卡（`host_has_lan`）时，优先调用 **`attach_lan_inplace()` 原地热挂**：直接把网卡移入运行中容器 netns（不重启 `procd`、不断 `10.200.1.2`），配置 `eth0` IPv4 + 重配运营商原生 IPv6 `/64` + 宿主 `table 200`（`via fe80::2 onlink`）+ 重启 `dnsmasq`/`odhcpd` + 校验 `fw3` + 调用 `tune_net_perf()`；仅在原地热挂失败时回退完整 `04` 重启；
      - 若尚未接管 5G WAN（如无卡开机后插卡），每 5 秒轮询 `find_rmnet_wan()`，发现 5G 立即调用 `ensure_wan()` + `ensure_wan_v6()` 自动接管；
    - 每 **30 秒（第 6 拍）**：
      - `ensure_wan()` + `ensure_wan_v6()`：重断言 `ip_forward` / IPv6 forwarding、table 100/200/201、rule 90/100/101/1000/1001，以及宿主 `iptables` `MASQUERADE` / `FORWARD` 规则（自动刷新 5G 重拨后的 IPv6 前缀）；
-     - 调用 `service_power_guard.sh` 保活电源守护；
+     - 调用 `tune_net_perf()` 幂等巡检 USB3 IRQ 绑核、A78 `core_ctl` 防隔离、RPS/RFS 与容器 `tcp_rmem`（无变更时不重启 `vendor.msm_irqbalance`，零日志刷屏）；
      - 调用 `ensure_container_fw()` 校验并自愈容器 `fw3`（`zone_wan_postrouting` `MASQUERADE` 与 `zone_wan_input`），**LAN 与 LAN-only/WAN-only 全模式均执行**。
 
 临时禁用自启（不删入口）：
@@ -458,6 +461,21 @@ $BB nsenter -t "$P" -m -u -n -p -- /system/bin/chroot /data/openwrt/rootfs /bin/
 adb shell su -c 'for d in /sys/bus/usb/devices/[23]-[1-9]*; do [ -f "$d/idVendor" ] && echo "$(basename $d) $(cat $d/idVendor):$(cat $d/idProduct) bcd=$(cat $d/bcdDevice) speed=$(cat $d/speed)Mbps usb=$(cat $d/version | tr -d " ") quirks=$(cat $d/quirks) $(cat $d/product 2>/dev/null)"; done; echo "mode=$(cat /sys/devices/platform/soc/a600000.ssusb/mode) power=$(cat /sys/class/typec/port0/power_role) data=$(cat /sys/class/typec/port0/data_role) usb_volt=$(cat /sys/class/power_supply/usb/voltage_now 2>/dev/null)"'
 ```
 
+### 7.5 双向千兆网络与 USB3 IRQ 调优核验
+
+```bash
+# 1) msm_irqbalance 状态、单次 bind-mount、SELinux 上下文与豁免 hwirq
+adb shell su -c 'echo "svc=$(getprop init.svc.vendor.msm_irqbalance) mounts=$(grep -c msm_irqbalance.conf /proc/mounts)"; ls -Z /vendor/etc/msm_irqbalance.conf; grep IGNORED_IRQ /vendor/etc/msm_irqbalance.conf'
+
+# 2) A78 core_ctl 防隔离、USB3 xHCI IRQ 绑核与主机 sysctl
+adb shell su -c 'echo "online=$(cat /sys/devices/system/cpu/online) core_ctl=$(cat /sys/devices/system/cpu/cpu4/core_ctl/min_cpus)/$(cat /sys/devices/system/cpu/cpu4/core_ctl/max_cpus)"; for irq in $(awk -F: "/xhci-hcd:usb|dwc3/{gsub(/[ \t]/,\"\",\$1); print \$1}" /proc/interrupts); do echo "irq=$irq aff=$(cat /proc/irq/$irq/smp_affinity) eff=$(cat /proc/irq/$irq/effective_affinity)"; done; echo "host_rmem=$(cat /proc/sys/net/ipv4/tcp_rmem) rps_sock=$(cat /proc/sys/net/core/rps_sock_flow_entries) flow_bmp=$(cat /proc/sys/net/core/flow_limit_cpu_bitmap) veth_rps=$(cat /sys/class/net/veth-host/queues/rx-0/rps_cpus)/$(cat /sys/class/net/veth-host/queues/rx-0/rps_flow_cnt)"'
+
+# 3) 容器侧 RPS/RFS、tcp_rmem、ethtool -C 与 BQL
+adb shell su -c 'P=$(cat /data/openwrt/run/container.pid); /data/adb/magisk/busybox nsenter -t "$P" -m -u -n -p -- /system/bin/chroot /data/openwrt/rootfs /bin/sh -c "export PATH=/usr/sbin:/usr/bin:/sbin:/bin; echo container_rmem=$(cat /proc/sys/net/ipv4/tcp_rmem); for d in veth-owrt eth0; do echo $d=$(cat /sys/class/net/$d/queues/rx-0/rps_cpus)/$(cat /sys/class/net/$d/queues/rx-0/rps_flow_cnt); done; ethtool -c eth0 | grep rx-usecs; echo bql_min=$(cat /sys/class/net/eth0/queues/tx-0/byte_queue_limits/limit_min)"'
+```
+
+期望：`svc=running`、`mounts=1`、`u:object_r:vendor_configs_file:s0`、`online=0-7`、`core_ctl=3/3`、`aff=10 eff=10`、`host_rmem=524288 1048576 8808040`、`container_rmem=4096 131072 524288`、`veth-host`/`veth-owrt`/`eth0` 均为 `60/4096`、`rx-usecs: 15`、`bql_min=0`。
+
 ---
 
 ## 8. 实测缺陷与修复
@@ -474,9 +492,6 @@ adb shell su -c 'for d in /sys/bus/usb/devices/[23]-[1-9]*; do [ -f "$d/idVendor
 | 宿主访问 `10.200.1.2` 走 5G | 默认路由优先，`from 10.200.1.0/30` 规则匹配不到宿主自身流量 | 增加 `ip rule add to 10.200.1.0/30 lookup main pref 90` |
 | 手机浏览器打不开 LuCI | uhttpd 的 RFC1918 过滤把 veth 私网当公网拒绝 | `rfc1918_filter=0` + 仅允许 `10.200.1.1` 的防火墙规则 |
 | LuCI 中文装不上 | opkg 索引架构文件名不匹配 | 手工安装 `luci-base` / `luci-i18n-*-zh-cn`，设置 `luci.main.lang=zh-cn` |
-| 电源守护不生效 | PID 文件跨重启残留，PID 被复用 | 校验 `/proc/<pid>/cmdline` 确实是守护进程 |
-| 迁移路径后新守护不启动 | 旧守护仍以已删除路径运行，PID 文件有效 | 杀掉旧进程、清 pid、重启守护 |
-| 看门狗只拉容器不拉守护 | 自启循环缺守护检查 | 每 30 秒调用 `service_power_guard.sh` |
 | 开机“设备内部出现问题” | 内核缺 `CONFIG_OPLUS_FINGERPRINT*`，`fps_hal` 崩溃循环 | 打开 OPlus 指纹驱动；一次性提示点掉后不再出现 |
 | 容器启动后 Android 时间跳回 1970 | OpenWrt `sysfixtime` 用 `hwclock -s` 读宿主 RTC（停在 1970）并写入系统时钟；关机又 `hwclock -w` 写回 | `03` 禁用 `sysfixtime`/`sysntpd`/`hwclock --systz`；`04` 在 init 后把 `/dev/rtc0` 覆盖为 `/dev/null` |
 | 容器每 30 秒失败重启并泄漏几百个实例 | pid 文件指向 unshare wrapper；失败时只杀 wrapper；veth peer 未创建 | 按 `/proc/<pid>/root` 杀整个进程树；等 PID namespace init；toybox 显式 `name` 创建 veth 并校验 peer；`04` 加锁 |
@@ -489,7 +504,9 @@ adb shell su -c 'for d in /sys/bus/usb/devices/[23]-[1-9]*; do [ -f "$d/idVendor
 | 带电非 PD 扩展坞重插掉线 / 降级 USB 2.0 | 非 PD 5V 坞不会发 `PR_SWAP`，易触发 `oplus_otg_disable_work` 与 WARP D+/D- 探测 | 最终改用标准 USB-PD 3.0 拓展坞原生握手 USB 3.2 Gen 1（5000 Mbps），并干净回退 Run #6 `fix_oplus_warp_probe.patch` 与极性强制逻辑 |
 | `r8152` 长时间满载 TX 几秒后 `Tx status -71` 永久假死 | ① `r8152` 忽略 `USB_QUIRK_NO_LPM` 强开芯片 U1/U2；② OnePlus 5.4 `xhci_align_td()` 用 32-bit `self.controller` 映射 SG bounce buffer 在 `swiotlb=0` + 8GB RAM 下报 `Cannot do DMA`；③ TX/RX/Intr `-EPROTO` 无自动复位（RX 静默 1,621 URBs/s 死循环） | 升级内置驱动至 **`r8152 v2.22.1-fix2`**（Run #9，0-KABI）：禁用 LPM、32-bit DMA 禁 SG（默认 `sg_en=disable`）、全端点单次防重入 `-EPROTO` 复位（150ms–2s 自愈）、收敛 `ocp_*` `WARN_ON_ONCE`；配合 5V 固定供电头实测 88 GB 零错零复位 |
 | 无 SIM 卡时 OpenWrt 一直卡在等待 5G 不拉起 | 旧版 `autorun`/`04` 强制等待 `rmnet` 默认路由 | 无 SIM 时直接以 LAN-only 模式拉起容器与 LuCI（保留 `pref 90`），看门狗每 5 秒轮询并在插卡后自动接管 5G IPv4/原生 IPv6 `/64` |
-| 重启后 Magisk 进入安全模式、模块全被禁用 | ColorOS 定时关机 + 电量耗尽连续在开机完成前触发多次 `shutdown,battery` 重启，踩中 Magisk 安全模式计数 | 关闭 ColorOS 定时关机，将 `service_power_guard.sh` 延迟至 `sys.boot_completed=1` 后拉起，并为 `autorun` / `04` 加单例锁与 PID cmdline 校验 |
+| 重启后 Magisk 进入安全模式、模块全被禁用 | ColorOS 定时关机 + 电量耗尽连续在开机完成前触发多次 `shutdown,battery` 重启，踩中 Magisk 安全模式计数 | 关闭 ColorOS 定时关机，等待 `sys.boot_completed=1` 后再启动容器，并为 `autorun` / `04` 加单例锁与 PID cmdline 校验（独立降频/停充守护已于 2026-12-29 移除） |
+| USB3 xHCI 中断漂移至小核 A55，熄屏下手动绑核失败 | Qualcomm `msm_irqbalance` 默认 `PRIO=1,1,1,1,0,0,0,0` 强制将中断拉回 A55，且 `IGNORED_IRQ=` 解析 **GICv3 hwirq**（非 Linux virq）；ColorOS 熄屏通过 `cpu4/core_ctl` 隔离 A78 核心 | `tune_net_perf()` 动态提取 `/proc/interrupts` 的 virq 与 GICv3 hwirq，带 `vendor_configs_file` SELinux 标签与 `/proc/mounts` 防叠加检查 bind-mount `msm_irqbalance.conf` 豁免 hwirq；先设 `cpu4/core_ctl` `max_cpus=min_cpus=3` 解除隔离再绑核 `cpu4`（`10`），并对 `veth-host`/`veth-owrt`/`eth0` 启用 RPS/RFS（`60`/`4096`） |
+| 千兆全双工压测 TX 塌缩（482 Mbps）、满载延迟飙升至 `40–55 ms` | 容器继承 Android 5G WAN 的 `net.ipv4.tcp_rmem=524288 1048576 8808040`（8.8 MB，约千兆 LAN BDP 的 70 倍），导致 PC 端未限速发送队列堆积 bufferbloat 拖慢回程 ACK | `tune_net_perf()` 仅在容器 netns 内设置 `net.ipv4.tcp_rmem="4096 131072 524288"`（宿主 5G WAN 保持 8.8 MB 不变）；60s 全双工回升至 **1,765 Mbps 均速（峰值 1,804 Mbps）**、满载 ping **`5–8 ms`（均值 `6 ms`）**、单流 RX 维持 `938 Mbps` |
 
 更完整的测试记录见 **[`TEST_REPORT.md`](TEST_REPORT.md)**。
 

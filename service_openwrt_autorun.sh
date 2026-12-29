@@ -178,7 +178,175 @@ attach_lan_inplace() {
         ip -6 route replace "$v6_net" via fe80::2 dev veth-host onlink table 200 2>/dev/null
     fi
     ensure_container_fw
+    tune_net_perf
     container_has_lan
+}
+
+# Idempotent USB3 xHCI IRQ pinning (A78 cpu4) + surgical msm_irqbalance
+# exemption (IGNORED_IRQ= takes GIC hwirqs, not Linux virqs) + host/container
+# RPS/RFS tuning (A78 cpu5,6).  Leave r8152 rx-usecs (15) and BQL limit_min (0)
+# untouched.
+tune_net_perf() {
+    conf_src="/vendor/etc/msm_irqbalance.conf"
+    conf_dst="/data/openwrt/run/msm_irqbalance.conf"
+    changed=0
+
+    xhci_virqs=$($BB awk -F: '/xhci-hcd:usb|dwc3/ {gsub(/[ \t]/, "", $1); if ($1 ~ /^[0-9]+$/) print $1}' /proc/interrupts 2>/dev/null)
+    xhci_virqs=$(echo $xhci_virqs)
+    xhci_hwirqs=$($BB awk '/xhci-hcd:usb|dwc3/ {
+        for (i = 2; i <= NF; i++) {
+            if ($i ~ /^GIC/) {
+                if ($(i+1) ~ /^[0-9]+$/) print $(i+1)
+                break
+            }
+        }
+    }' /proc/interrupts 2>/dev/null)
+    xhci_hwirqs=$(echo $xhci_hwirqs)
+
+    if [ -n "$xhci_hwirqs" ] && [ -f "$conf_src" ]; then
+        need_irqbal_update=$($BB awk -v irqs="$xhci_hwirqs" '
+            BEGIN { n = split(irqs, arr, /[ \t]+/); miss = 1 }
+            /^IGNORED_IRQ=/ {
+                sub(/\r$/, ""); sub(/[ \t]+$/, "")
+                val = "," substr($0, 13) ","
+                miss = 0
+                for (i = 1; i <= n; i++) {
+                    if (arr[i] != "" && index(val, "," arr[i] ",") == 0) { miss = 1; break }
+                }
+            }
+            END { print miss }
+        ' "$conf_src" 2>/dev/null)
+
+        if [ "$need_irqbal_update" = "1" ]; then
+            ctx=$(ls -Z "$conf_src" 2>/dev/null | $BB awk '{print $1}')
+            case "$ctx" in
+                u:object_r:*) ;;
+                *) ctx="u:object_r:vendor_configs_file:s0" ;;
+            esac
+
+            $BB awk -v irqs="$xhci_hwirqs" '
+                BEGIN { n = split(irqs, arr, /[ \t]+/); found = 0 }
+                /^IGNORED_IRQ=/ {
+                    sub(/\r$/, ""); sub(/[ \t]+$/, "")
+                    val = substr($0, 13)
+                    for (i = 1; i <= n; i++) {
+                        irq = arr[i]
+                        if (irq == "") continue
+                        if (index("," val ",", "," irq ",") == 0) {
+                            val = (val == "" ? irq : val "," irq)
+                        }
+                    }
+                    print "IGNORED_IRQ=" val
+                    found = 1
+                    next
+                }
+                { print }
+                END {
+                    if (!found) {
+                        val = ""
+                        for (i = 1; i <= n; i++) {
+                            irq = arr[i]
+                            if (irq == "") continue
+                            val = (val == "" ? irq : val "," irq)
+                        }
+                        if (val != "") print "IGNORED_IRQ=" val
+                    }
+                }
+            ' "$conf_src" > "$conf_dst.tmp" 2>/dev/null
+
+            if [ -s "$conf_dst.tmp" ]; then
+                stop vendor.msm_irqbalance 2>/dev/null
+                if $BB awk -v p="$conf_src" '$2 == p {found=1} END {exit !found}' /proc/mounts 2>/dev/null; then
+                    umount "$conf_src" 2>/dev/null
+                fi
+                cat "$conf_dst.tmp" > "$conf_dst"
+                chmod 644 "$conf_dst" 2>/dev/null
+                chcon "$ctx" "$conf_dst" 2>/dev/null
+                if ! $BB awk -v p="$conf_src" '$2 == p {found=1} END {exit !found}' /proc/mounts 2>/dev/null; then
+                    mount -o bind "$conf_dst" "$conf_src" 2>/dev/null
+                fi
+                start vendor.msm_irqbalance 2>/dev/null
+                sleep 1
+                log "net-perf: exempted USB3 hwirq(s) [$xhci_hwirqs] (virq=[$xhci_virqs]) in msm_irqbalance.conf"
+            fi
+            rm -f "$conf_dst.tmp"
+        fi
+    fi
+
+    # Keep A78 cores (cpu4,5,6) un-isolated from Qualcomm core_ctl so IRQ
+    # affinity (cpu4) and RPS (cpu5,6) succeed and persist while screen is off.
+    if [ -d /sys/devices/system/cpu/cpu4/core_ctl ]; then
+        cc=/sys/devices/system/cpu/cpu4/core_ctl
+        if [ -w "$cc/max_cpus" ] && [ "$(cat "$cc/max_cpus" 2>/dev/null)" != "3" ]; then
+            echo 3 > "$cc/max_cpus" 2>/dev/null && changed=1
+        fi
+        if [ -w "$cc/min_cpus" ] && [ "$(cat "$cc/min_cpus" 2>/dev/null)" != "3" ]; then
+            echo 3 > "$cc/min_cpus" 2>/dev/null && changed=1
+        fi
+        [ "$(cat /sys/devices/system/cpu/cpu4/isolate 2>/dev/null)" = "1" ] && sleep 1
+    fi
+
+    for irq in $xhci_virqs; do
+        aff_file="/proc/irq/$irq/smp_affinity"
+        if [ -w "$aff_file" ] && [ "$(cat "$aff_file" 2>/dev/null)" != "10" ]; then
+            if echo 10 > "$aff_file" 2>/dev/null; then
+                log "net-perf: pinned USB3 IRQ $irq -> cpu4 (smp_affinity=10)"
+            fi
+        fi
+    done
+
+    for kv in \
+        "/proc/sys/net/core/rps_sock_flow_entries:32768" \
+        "/proc/sys/net/core/flow_limit_cpu_bitmap:60" \
+        "/proc/sys/net/core/netdev_budget:600" \
+        "/proc/sys/net/core/netdev_max_backlog:2000"
+    do
+        p="${kv%%:*}"
+        v="${kv#*:}"
+        if [ -w "$p" ] && [ "$(cat "$p" 2>/dev/null)" != "$v" ]; then
+            echo "$v" > "$p" 2>/dev/null && changed=1
+        fi
+    done
+
+    if [ -d /sys/class/net/veth-host/queues/rx-0 ]; then
+        q=/sys/class/net/veth-host/queues/rx-0
+        if [ -w "$q/rps_cpus" ] && [ "$(cat "$q/rps_cpus" 2>/dev/null)" != "60" ]; then
+            echo 60 > "$q/rps_cpus" 2>/dev/null && changed=1
+        fi
+        if [ -w "$q/rps_flow_cnt" ] && [ "$(cat "$q/rps_flow_cnt" 2>/dev/null)" != "4096" ]; then
+            echo 4096 > "$q/rps_flow_cnt" 2>/dev/null && changed=1
+        fi
+    fi
+
+    if container_running; then
+        pid=$(cat "$PIDFILE" 2>/dev/null)
+        ns_changed=$($BB nsenter -t "$pid" -m -u -n -p -- /system/bin/chroot /data/openwrt/rootfs /bin/sh -c '
+            export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+            c=0
+            for dev in veth-owrt eth0; do
+                q="/sys/class/net/$dev/queues/rx-0"
+                [ -d "$q" ] || continue
+                if [ -w "$q/rps_cpus" ] && [ "$(cat "$q/rps_cpus" 2>/dev/null)" != "60" ]; then
+                    echo 60 > "$q/rps_cpus" 2>/dev/null && c=1
+                fi
+                if [ -w "$q/rps_flow_cnt" ] && [ "$(cat "$q/rps_flow_cnt" 2>/dev/null)" != "4096" ]; then
+                    echo 4096 > "$q/rps_flow_cnt" 2>/dev/null && c=1
+                fi
+            done
+            if [ -w /proc/sys/net/ipv4/tcp_rmem ]; then
+                cur_rmem=$(echo $(cat /proc/sys/net/ipv4/tcp_rmem 2>/dev/null))
+                if [ "$cur_rmem" != "4096 131072 524288" ]; then
+                    echo "4096 131072 524288" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null && c=1
+                fi
+            fi
+            echo "$c"
+        ' 2>/dev/null)
+        [ "$ns_changed" = "1" ] && changed=1
+    fi
+
+    if [ "$changed" = "1" ]; then
+        log "net-perf: applied host sysctls, RPS/RFS (60/4096), and container tcp_rmem (4096 131072 524288)"
+    fi
 }
 
 # Find the active 5G interface.  Do not use the system default route: Wi-Fi may
@@ -347,8 +515,8 @@ ensure_wan() {
     esac
 }
 
-# Wait for Android to finish booting at full CPU speed before throttling CPU
-# or starting OpenWrt, so boot-complete fires promptly and resets Magisk bootloop.
+# Wait for Android to finish booting before starting OpenWrt, so boot-complete
+# fires promptly and resets Magisk bootloop.
 i=0
 while [ "$(getprop sys.boot_completed)" != "1" ] && [ $i -lt 90 ]; do
     sleep 2
@@ -359,9 +527,6 @@ log "boot_completed=$(getprop sys.boot_completed 2>/dev/null) (waited $((i * 2))
 if [ -f "$DISABLE_FLAG" ]; then
     log "disable_autorun present ($DISABLE_FLAG); skipping initial startup"
 else
-    # Keep cpu7 offline and the battery in the 50-60% band (started after boot_completed).
-    [ -f /data/openwrt/scripts/service_power_guard.sh ] && /system/bin/sh /data/openwrt/scripts/service_power_guard.sh
-
     # Optional headless power tuning (only when explicitly enabled).
     if [ -f "/data/openwrt/enable_headless" ] && [ -f "/data/openwrt/scripts/05_headless_power_control.sh" ]; then
         /system/bin/sh /data/openwrt/scripts/05_headless_power_control.sh > /data/openwrt/logs/power.log 2>&1
@@ -388,26 +553,27 @@ else
     esac
     log "WAN interface: ${IF:-none} (sim=${SIM_STATE:-unknown})"
 
-    # Wait briefly for the USB LAN NIC so the container gets its LAN port on first start.
-    i=0
-    while ! host_has_lan && [ $i -lt 10 ]; do
-        sleep 2
-        i=$((i+1))
-    done
-
     if container_running; then
         log "container already running, skip"
     else
+        # Wait briefly for the USB LAN NIC so the container gets its LAN port on first start.
+        i=0
+        while ! host_has_lan && [ $i -lt 10 ]; do
+            sleep 2
+            i=$((i+1))
+        done
+
         log "starting OpenWrt container (WAN=${IF:-none})"
         /system/bin/sh /data/openwrt/scripts/04_start_openwrt_and_network.sh >> "$LOG" 2>&1
         log "04 exit=$?"
     fi
 
     ensure_wan
+    tune_net_perf
 fi
 
 # Watchdog: fast 5s liveness + USB LAN hot-attach (+ fast 5s WAN attach while
-# waiting in LAN-only mode); heavier WAN/fw/power checks run every 6th tick (30s).
+# waiting in LAN-only mode); heavier WAN/fw/net-perf checks run every 6th tick (30s).
 # Create /data/openwrt/disable_autorun to pause.
 TICK=0
 while true; do
@@ -419,7 +585,7 @@ while true; do
         ensure_wan
     fi
     if [ $((TICK % 6)) -eq 0 ]; then
-        [ -f /data/openwrt/scripts/service_power_guard.sh ] && /system/bin/sh /data/openwrt/scripts/service_power_guard.sh
+        tune_net_perf
     fi
 
     if ! container_running; then

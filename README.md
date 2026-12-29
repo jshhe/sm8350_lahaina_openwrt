@@ -10,7 +10,7 @@
 - **IPv6**：运营商 `/64` 原生共享，**不做 NAT66**。
 
 > **项目状态：已达生产稳定态（持续验证中）。**
-> 最后一次上机验证：2026-12-28。Android 关键功能、CI Run #9 自定义内核（`52303125614`，**纯净 OnePlus 原厂树 + `r8152 v2.22.1-fix2`**，无 WARP 补丁）、容器（支持无 SIM 卡先启 LAN-only + 插卡后 5 秒自动接管 5G IPv4/原生 IPv6）、LuCI 中文、时间/RTC 隔离、标准 USB-PD 扩展坞 **USB 3.2 Gen 1（5000 Mbps）边充边用**、5 秒看门狗原地热挂，以及 **5V 固定供电 + `v2.22.1-fix2` 连续 11 分钟 / 88.00 GB 满载压测（915 Mbps TX / 1.2 Gbps 均衡双向）零错误、零丢包、零复位** 均已通过。
+> 最后一次上机验证：2026-12-29。Android 关键功能、CI Run #9 自定义内核（`52303125614`，**纯净 OnePlus 原厂树 + `r8152 v2.22.1-fix2`**，无 WARP 补丁）、容器（支持无 SIM 卡先启 LAN-only + 插卡后 5 秒自动接管 5G IPv4/原生 IPv6）、LuCI 中文、时间/RTC 隔离、标准 USB-PD 扩展坞 **USB 3.2 Gen 1（5000 Mbps）边充边用**、5 秒看门狗原地热挂、**5V 固定供电连续 11 分钟 / 88.00 GB 满载压测零错误零复位**，以及 **`tune_net_perf()` 60 秒连续全双工满载压测（863 Mbps RX + 902 Mbps TX = 1,765 Mbps 均速，峰值 1,804 Mbps / 93.7% GbE 全双工，`0.0000%` IRQ 漂移，满载 ping `5–8 ms` 均值 `6 ms`）** 均已通过；原厂全核全频与正常充电保持不变。
 > 尚未完成：2.5G 网卡（RTL8156B/BG）冷启动复验、24–72 小时耐力测试。
 
 ---
@@ -85,7 +85,8 @@ Android 宿主 + namespace/chroot 容器 + USB 网卡 netns 直通 + 5G 宿主 N
 | 容器防火墙 (`fw3`) | ✅ | `04` 末尾重启 + 看门狗每 30 秒双模式自愈（LAN 与 WAN-only 均覆盖），`zone_wan_input`（`Allow-Host-UI`）与 `MASQUERADE` 生效 |
 | IPv4 NAT | ✅ | LAN → veth → 宿主 MASQUERADE → 5G，PC ping `223.5.5.5` 0% 丢包 |
 | 原生 IPv6 | ✅ | PC 自动获得运营商 `/64`，宿主 `table 200` 经 `via fe80::2 onlink` 转发，ping `2400:3200::1` 0% 丢包 |
-| 电源守护与防安全模式 | ✅ | `cpu7=0`、A55 1.32GHz、A78 1.44GHz、60% 停充 / 50% 恢复；延迟至 `sys.boot_completed=1` 后拉起防触发 Magisk 安全模式 |
+| 双向千兆网络与 USB3 IRQ 调优 | ✅ | 幂等 `tune_net_perf()`（GICv3 hwirq 精准豁免 `msm_irqbalance` + A78 `core_ctl` 防隔离 + IRQ→`cpu4` + RPS/RFS `cpu5,6` + 容器 `tcp_rmem`）；60s 全双工实测 **1,765 Mbps 均速（峰值 1,804 Mbps）**、**0.0000% IRQ 漂移**、满载 ping `5–8 ms`（均值 `6 ms`）、单流 RX `938 Mbps` |
+| 原生性能与开机防安全模式 | ✅ | 保留原厂全核在线（`0-7` 全频）与正常充电策略（已按用户需求移除独立降频/停充守护脚本）；自启脚本等待 `sys.boot_completed=1` 后再拉起容器，防止开机早期触发 Magisk 安全模式 |
 | 宿主时间 | ✅ | 容器不再读写 RTC；重启后由 Android NTP 校正 |
 | 标准 PD 扩展坞 USB 3.0 & 原地热挂 | ✅ | 标准 USB-PD 3.0 拓展坞原生握手 `USB 3.2 Gen 1`（5000 Mbps）边充边用（已回退非 PD 坞 WARP 补丁与极性强制逻辑）；5 秒看门狗 + `attach_lan_inplace()` 原地热挂，无 SIM 时先启 LAN-only、插卡后自动接管 5G IPv4/IPv6 |
 | 开机自启 | ✅ | 免手操冷启动通过（单 `procd`、0 泄漏；无卡先启 LAN/LuCI，有卡 5 秒自动挂载 5G）；2.5G 网卡冷启动待复验 |
@@ -200,11 +201,21 @@ EFS 写入重启后保持（已验证多次重启）。
 - 容器内统一改名为 `eth0`，配置 `192.168.2.1/24`；
 - 宿主不再参与 LAN 侧 DHCP/NAT，避免双层 NAT；
 - 网卡热插拔与标准 USB-PD 扩展坞切换由 **5 秒快速看门狗** + `attach_lan_inplace()` 原地热挂（不重启 `procd`、不断 `10.200.1.2`，重配 IPv4/原生 IPv6 `/64`/`table 200`，仅在失败时回退 `04`）兜底；无 SIM 卡时也会先拉起 LAN-only + LuCI，插卡/5G 就绪后 5 秒内自动接管 IPv4/IPv6 WAN。
-- **24/7 供电建议（经 A/B 压测实证）**：配合标准 USB-PD 拓展坞，**优先使用 5V 固定供电充电头**（而非 9V PD 升压或无线充）。实测 5V 供电下连续 11 分钟 / **88.00 GB**（含 915 Mbps TX 与 1.2 Gbps 均衡双向）**零错误、零丢包、零 USB 复位**，电量稳在 `56% → 56%` 且机身低温；使用 9V PD 时因拓展坞内部 DC-DC 纹波偶发每 ~15 GB 1 次 `-71`，由 `v2.22.1-fix2` 在 150 ms–2 秒内自动无感自愈。
+- **24/7 供电建议（经 A/B 压测实证）**：配合标准 USB-PD 拓展坞，**优先使用 5V 固定供电充电头**（而非 9V PD 升压或无线充）。实测 5V 供电下连续 11 分钟 / **88.00 GB**（含 915 Mbps TX 与 1.2 Gbps 均衡双向）**零错误、零丢包、零 USB 复位**且机身低温（满载 60 秒 1.76 Gbps 全双工压测下电池温度 `30.0°C`）；使用 9V PD 时因拓展坞内部 DC-DC 纹波偶发每 ~15 GB 1 次 `-71`，由 `v2.22.1-fix2` 在 150 ms–2 秒内自动无感自愈。
 
 ### 3.6 IPv6
 
 采用和 Android 热点相同的模型：**运营商 `/64` 同时用于上游和 LAN，按地址转发，不做 NAT66**。详见 **[`IPV6_NOTES.md`](IPV6_NOTES.md)**。
+
+### 3.7 双向千兆网络与 USB3 IRQ 调优（`tune_net_perf`）
+
+`scripts/04_start_openwrt_and_network.sh` 与 `service_openwrt_autorun.sh` 内置幂等 `tune_net_perf()`（在容器启动、`attach_lan_inplace()` 热挂以及 30 秒周期看门狗中自动维护），一次性根治千兆全双工不均衡、熄屏断绑核与 LAN bufferbloat：
+
+1. **精准豁免 `msm_irqbalance`（GICv3 hwirq）**：Qualcomm `msm_irqbalance` 默认 `PRIO=1,1,1,1,0,0,0,0` 会把 USB3 xHCI 中断拉回小核 A55，且 `IGNORED_IRQ=` 解析的是 **GICv3 hwirq**（而非 Linux virq）。`tune_net_perf()` 动态解析 `/proc/interrupts`（`xhci-hcd:usb|dwc3`）的 `virq` 与 `hwirq`（不硬编码中断号），将 `hwirq` 追加生成 `/data/openwrt/run/msm_irqbalance.conf` 并赋予 SELinux 上下文 `u:object_r:vendor_configs_file:s0`，经 `/proc/mounts` 检查防止叠加挂载后 bind-mount 到 `/vendor/etc/msm_irqbalance.conf`，仅在变更时重启 `vendor.msm_irqbalance`。
+2. **A78 `core_ctl` 防隔离 + IRQ 绑核 + RPS/RFS**：针对 ColorOS 熄屏时 `cpu4/core_ctl` 隔离 A78 核心导致绑核失效的问题，先将 `cpu4/core_ctl/{max_cpus,min_cpus}` 设为 `3` 保持 `cpu4,5,6` 在线，再将 USB3 xHCI IRQ 绑核至 A78 `cpu4`（`smp_affinity=10`）；在 `veth-host`、容器 `veth-owrt` 与容器 `eth0` 上启用 RPS/RFS（`rps_cpus=60` 指向 A78 `cpu5,6`，`rps_flow_cnt=4096`，`rps_sock_flow_entries=32768`，`flow_limit_cpu_bitmap=60`，`netdev_budget=600`，`netdev_max_backlog=2000`），并保持 `ethtool -C eth0 rx-usecs=15` 与 BQL `limit_min=0` 不变。
+3. **容器隔离 `tcp_rmem` 消除 LAN Bufferbloat**：仅在容器 netns 设置 `net.ipv4.tcp_rmem="4096 131072 524288"`（Android 宿主 5G WAN 维持 `524288 1048576 8808040` 不变），消除 8.8 MB 接收窗口在千兆 LAN 侧引发的 `40–55 ms` 发送队列积压，同时保留 `938 Mbps` 单流 RX 线速。
+
+60 秒连续全双工实测（双进程 `5201 RX + 5202 TX`，各 `-P 4`）：**863 Mbps RX + 902 Mbps TX = 1,765 Mbps 均速（峰值 1,804 Mbps，达千兆 TCP 全双工理论极限 93.7%）**，满载 ping **`5–8 ms`（均值 `6 ms`）**，`vendor.msm_irqbalance` 运行期间 **`0.0000%` IRQ 漂移**（`+639,284` 全部命中 `cpu4`），`0` 复位/`0` 新 AVC。
 
 ---
 
@@ -220,9 +231,8 @@ sm8350_lahaina/
 ├── firmware/rtl_nic/           # RTL8156 固件
 ├── anykernel/                  # AnyKernel3 配置
 ├── magisk/                     # r8152 兜底 Magisk 模块模板
-├── scripts/                    # 01/01b/02/03/04/05/05b/06、KABI 校验
-├── service_openwrt_autorun.sh  # 开机自启（支持无卡 LAN-only + 自动 5G 接管）+ 5 秒看门狗 + 原地热挂
-├── service_power_guard.sh      # 电源守护拉起/防重复（延后至 boot_completed=1）
+├── scripts/                    # 01/01b/02/03/04/05/06、KABI 校验
+├── service_openwrt_autorun.sh  # 开机自启（无卡 LAN-only + 5G 自动接管）+ 5 秒看门狗 + 原地热挂 + 网络调优
 ├── Cellular/                   # 5G n41+n79 CA 修复、QMI/抓包工具与记录
 ├── artifacts/kernel_run9/      # 当前 Run #9 构建产物与活跃 boot（本地，不提交）
 ├── openwrt_rootfs/             # OpenWrt rootfs tar.gz（本地，不提交）
@@ -238,11 +248,11 @@ OpenWrt 相关的包、软件、配置、脚本、镜像、状态、日志**只�
 ```text
 /data/openwrt/
 ├── rootfs/      # OpenWrt 系统：软件包、二进制、/etc/config 配置
-├── scripts/     # 03/04/05b、自启、守护脚本
+├── scripts/     # 03/04/05、自启脚本
 ├── packages/    # .ipk 包（如 luci-base）
 ├── images/      # rootfs tar.gz
-├── run/         # container.pid / autorun.pid / power_guard.pid
-└── logs/        # autorun / power_guard / network / init 日志
+├── run/         # container.pid / autorun.pid / msm_irqbalance.conf
+└── logs/        # autorun / network / init 日志
 ```
 
 Magisk 只保留一个入口：

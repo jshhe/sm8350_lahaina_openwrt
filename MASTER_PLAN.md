@@ -1,8 +1,8 @@
 # 总计划与执行记录（As-Built）
 
 > 项目：一加 9 Pro（SM8350 / lemonadep / LE2120）→ Android + OpenWrt 5G CPE
-> 状态：**主链路、Run #9 `r8152 v2.22.1-fix2` 内核、标准 USB-PD 扩展坞 + 5V 固定供电（88.00 GB 满载压测零错零复位）、无 SIM 卡 LAN-only 启动 + 插卡自动 5G 接管、原地热挂与安全模式加固均已验收通过**；剩余 2.5G 网卡冷启动复验、24–72 小时耐力测试及可选项。
-> 最后更新：2026-12-28
+> 状态：**主链路、Run #9 `r8152 v2.22.1-fix2` 内核、标准 USB-PD 扩展坞 + 5V 固定供电（88.00 GB 满载压测零错零复位）、`tune_net_perf()` 60 秒全双工压测（1,765 Mbps 均速 / 峰值 1,804 Mbps，`0.0000%` IRQ 漂移，满载 ping `5–8 ms`）、无 SIM 卡 LAN-only 启动 + 插卡自动 5G 接管、原地热挂与安全模式加固均已验收通过**；剩余 2.5G 网卡冷启动复验、24–72 小时耐力测试及可选项。
+> 最后更新：2026-12-29
 
 ---
 
@@ -14,7 +14,7 @@
 2. 让手机同时成为一台 5G CPE：USB 网卡做 LAN，5G 做 WAN；
 3. OpenWrt 提供 DHCP / DNS / RA / LuCI / SSH / 防火墙 / 代理能力；
 4. 2.5G 驱动内置内核，不依赖 Magisk 模块；
-5. 电池长期保持在 50–60%，Cortex-X1 离线；
+5. 保留 Android 原厂全核全频（`0-7`）与正常充电策略，同时通过 USB3 中断绑核、RPS/RFS 与容器侧 `tcp_rmem` 调优实现千兆双向满速；
 6. 所有 OpenWrt 文件集中在 `/data/openwrt/`；
 7. 内核可云端构建，KABI 可验证，失败可回滚。
 
@@ -77,8 +77,8 @@
 | 18 | IPv4 NAT / 策略路由 | ✅ | PC DHCP、5G 出口 |
 | 19 | 原生 IPv6 `/64` | ✅ | PC 可 ping 容器与外网 |
 | 20 | LuCI 中文 | ✅ | `lang="zh-cn"`，标题“概览” |
-| 21 | 电源/充电守护 | ✅ | cpu7=0，60% 停充 |
-| 22 | 开机自启 / 看门狗 | ✅ | 5s 快速看门狗 + 30s 周期检查；千兆 RTL8153 冷启动与 11s 原地热挂通过；2.5G 待复验 |
+| 21 | 历史电源/充电守护（已移除） | ➖ | 早期曾验证独立限频/停充守护；2026-12-29 按用户需求移除，恢复原厂全核在线（`0-7`）与正常充电 |
+| 22 | 开机自启 / 看门狗 | ✅ | 5s 快速看门狗 + 30s 周期检查（含 `tune_net_perf()`）；千兆 RTL8153 冷启动与原地热挂通过；2.5G 待复验 |
 | 23 | 目录统一 `/data/openwrt` | ✅ | 唯一入口 `service.d/00_openwrt.sh`（清 `ASH_STANDALONE`） |
 | 24 | 仓库审计 / 历史压缩 / 清理 | ✅ | 无密钥/序列号，移除废旧预 CI 脚本与工作区临时旧备份 `.img`，GPL-2.0 + NOTICE |
 | 25 | 容器时钟/RTC 隔离 | ✅ | 禁用 sysfixtime/sysntpd，RTC 覆盖为 null |
@@ -86,8 +86,9 @@
 | 27 | Magisk `ASH_STANDALONE` 与 `fw3` 竞态修复 | ✅ | 三层清 `ASH_STANDALONE` + `pgrep -P`；`04` 末尾重启 `fw3` + 看门狗每 30s 双模式 `ensure_container_fw` |
 | 28 | 原生 IPv6 `table 200` 下一跳修复 | ✅ | `via fe80::2 dev veth-host onlink`，PC ping `2400:3200::1` 0% 丢包 |
 | 29 | 标准 USB-PD 3.0 拓展坞切换与纯净内核回退 | ✅ | 换用标准 PD 坞原生握手 USB 3.2 Gen 1（5000 Mbps），Run #7 移除 `fix_oplus_warp_probe.patch` 与非 PD 临时脚本 |
-| 30 | Magisk 安全模式防呆、ColorOS 14 OTA 拦截与无卡 LAN-only 启动 | ✅ | 延后电源守护至 `boot_completed=1`；三层可逆 OTA 拦截；无 SIM 先启 LAN/LuCI + 插卡 5 秒自动接管 5G IPv4/IPv6 `/64` |
+| 30 | Magisk 安全模式防呆、ColorOS 14 OTA 拦截与无卡 LAN-only 启动 | ✅ | 等待 `boot_completed=1` 后再启动容器；三层可逆 OTA 拦截；无 SIM 先启 LAN/LuCI + 插卡 5 秒自动接管 5G IPv4/IPv6 `/64` |
 | 31 | `r8152 v2.22.1-fix2` 满载防炸修复与 5V 供电 A/B 实测验收 | ✅ | Run #9（`6ea3898`）：LPM 拦截 + 32-bit DMA 禁 SG + TX/RX/Intr 统一 `-EPROTO` 复位 + 0 `WARN`；5V 充电头下 11 分钟 / 88.00 GB 满载压测 **0 错 / 0 丢包 / 0 复位** |
+| 32 | 双向千兆性能调优（`tune_net_perf`）与原厂全核充电恢复 | ✅ | 移除独立降频/停充守护；GICv3 hwirq 豁免 `msm_irqbalance` + A78 `core_ctl` 防隔离 + IRQ→`cpu4` + RPS/RFS `cpu5,6` + 容器 `tcp_rmem`；60s 全双工实测 **1,765 Mbps 均速 / 峰值 1,804 Mbps**、**0.0000% IRQ 漂移**、满载 ping `5–8 ms` |
 
 ---
 
@@ -162,10 +163,18 @@
 
 ### D10：标准 USB-PD 拓展坞 + `r8152 v2.22.1-fix2` + 5V 固定供电
 
-- Magisk 默认以 BusyBox ash 独立模式（`ASH_STANDALONE=1`）运行 `service.d`，必须在 `00_openwrt.sh`、`service_openwrt_autorun.sh`、`04` 三层清除 `ASH_STANDALONE` 并重执 `/system/bin/sh`；并将 `service_power_guard.sh` 延后至 `sys.boot_completed=1` 后拉起以防早启动重启踩中 Magisk 安全模式；
+- Magisk 默认以 BusyBox ash 独立模式（`ASH_STANDALONE=1`）运行 `service.d`，必须在 `00_openwrt.sh`、`service_openwrt_autorun.sh`、`04` 三层清除 `ASH_STANDALONE` 并重执 `/system/bin/sh`；并等待 `sys.boot_completed=1` 后再启动容器，防止早启动重启踩中 Magisk 安全模式；
 - 最终采用**标准 USB-PD 3.0 拓展坞**原生握手 USB 3.2 Gen 1（5000 Mbps）与 `[sink]` 边充边用，回退了早期针对非 PD 5V 坞的 `fix_oplus_warp_probe.patch` 与极性强制逻辑，保持 OnePlus 原厂内核源码 100% 干净；
 - 针对 SM8350 5.4 + RTL8153B 长时间满载 TX 死锁（`Tx status -71` / `Cannot do DMA >4GB` / RX 1,621 URBs/s 静默假死），仅在 `drivers/r8152/r8152.c` 落位 0-KABI 修复（**`v2.22.1-fix2`**，Run #9）：遵守 `USB_QUIRK_NO_LPM` / `!lpm_capable`、32-bit DMA / `xhci_align_td` 禁 SG（默认 `sg_en=disable`）、TX/RX/Intr 统一单次 `-EPROTO` 自动复位（150ms–2s 恢复）、收敛 `ocp_*` `WARN_ON_ONCE`；
-- 经 9V PD / 纯电池 / 5V 固定供电三组严格 A/B 压测验证：**5V 固定供电充电头**可彻底消除 9V PD 升/降压纹波对 USB 3.0 差分线的串扰（连续 11 分钟 / 88.00 GB 满载 **0 错 / 0 复位**、电量稳在 `56% → 56%`、机身低温），为 24/7 CPE 最优供电方案（显著优于 9V PD 与高发热无线充）。
+- 经 9V PD / 纯电池 / 5V 固定供电三组严格 A/B 压测验证：**5V 固定供电充电头**可彻底消除 9V PD 升/降压纹波对 USB 3.0 差分线的串扰（连续 11 分钟 / 88.00 GB 满载 **0 错 / 0 复位**、机身低温），为 24/7 CPE 最优供电方案（显著优于 9V PD 与高发热无线充）。
+
+### D11：双向千兆调优（`tune_net_perf`）与保留原厂全核充电
+
+- 2026-12-29 按用户需求移除早期独立的 CPU 降频/停充守护脚本，系统保持原厂全部 8 核全频在线与正常充电（仅保留可选 `05_headless_power_control.sh`）；
+- 为在不改内核的前提下跑满千兆双向全双工，`04` 与 `autorun` 内置幂等 `tune_net_perf()`（启动、`attach_lan_inplace()` 热挂、30s 周期巡检均生效）：
+  1. 动态读取 `/proc/interrupts` 中 USB3 xHCI 的 `virq` 与 GICv3 `hwirq`（`msm_irqbalance` 的 `IGNORED_IRQ=` 解析 GIC hwirq，非 Linux virq），带 `u:object_r:vendor_configs_file:s0` 标签与 `/proc/mounts` 防叠加守卫 bind-mount `/data/openwrt/run/msm_irqbalance.conf` 到 `/vendor/etc/msm_irqbalance.conf`，仅变更时重启 `vendor.msm_irqbalance`；
+  2. 先置 `cpu4/core_ctl/{max_cpus,min_cpus}=3` 抵抗 ColorOS 熄屏对 A78 的隔离，再将 USB3 xHCI IRQ 绑核至 A78 `cpu4`（`smp_affinity=10`），并在 `veth-host`/`veth-owrt`/`eth0` 开启 RPS/RFS（`rps_cpus=60` 指向 A78 `cpu5,6`、`rps_flow_cnt=4096`、`rps_sock_flow_entries=32768`、`flow_limit_cpu_bitmap=60`、`netdev_budget=600`、`netdev_max_backlog=2000`），保持 `rx-usecs=15` 与 BQL `limit_min=0` 不变；
+  3. 仅在容器 netns 设置 `net.ipv4.tcp_rmem="4096 131072 524288"`（保持 Android 宿主 5G WAN 的 `524288 1048576 8808040` 不变），消除千兆 LAN 40–55 ms bufferbloat；60 秒全双工实测 **1,765 Mbps 均速（峰值 1,804 Mbps）**、**0.0000% IRQ 漂移**、满载 ping **`5–8 ms`（均值 `6 ms`）**。
 
 ---
 
@@ -191,14 +200,12 @@
 | `scripts/01b_full_backup_all_partitions.sh` | 117 分区全量备份 |
 | `scripts/02_patch_kernel_config.py` | 内核配置合入 |
 | `scripts/03_setup_openwrt_rootfs.sh` | 解压/适配 rootfs |
-| `scripts/04_start_openwrt_and_network.sh` | 启动容器（支持无卡 LAN-only）、netns 直通、veth、NAT、IPv6、`fw3` 重启 |
-| `scripts/05b_cpu_charge_guard.sh` | cpu7 离线、限频、50–60% 停充 |
-| `scripts/05_headless_power_control.sh` | 可选无头化节能 |
+| `scripts/04_start_openwrt_and_network.sh` | 启动容器（支持无卡 LAN-only）、netns 直通、veth、NAT、IPv6、`fw3` 重启、`tune_net_perf` 调优 |
+| `scripts/05_headless_power_control.sh` | 可选无头化精简（关屏幕/多媒体服务 + `wake_lock`） |
 | `scripts/06_android_functional_test.sh` | Android 功能/命名空间测试 |
 | `scripts/06_restore_gui.sh` | 恢复图形界面 |
 | `scripts/verify_kabi_crc.py` | 1,607 符号 CRC 闸门 |
-| `service_openwrt_autorun.sh` | 开机自启（无卡 LAN-only + 5s 自动 5G 接管）+ 5 秒快速看门狗（`attach_lan_inplace` 原地热挂）+ 30 秒周期检查（WAN / IPv6 刷新 / `fw3` 自愈 / 电源守护） |
-| `service_power_guard.sh` | 电源守护拉起/防重复（延后至 `boot_completed=1`） |
+| `service_openwrt_autorun.sh` | 开机自启（无卡 LAN-only + 5s 自动 5G 接管）+ 5 秒快速看门狗（`attach_lan_inplace` 原地热挂）+ 30 秒周期检查（WAN / IPv6 刷新 / `fw3` 自愈 / `tune_net_perf` 幂等巡检） |
 
 ---
 
@@ -215,9 +222,10 @@
 - [x] LuCI 中文可访问（PC `http://192.168.2.1/` 与手机浏览器 `http://10.200.1.2/`）
 - [x] IPv4 出口正常（`223.5.5.5` 0% 丢包）
 - [x] IPv6 原生 `/64` 正常（`table 200` `via fe80::2 onlink`，`2400:3200::1` 0% 丢包，重拨自动刷新）
-- [x] cpu7 离线，60% 停充（延后至 `boot_completed=1` 拉起）
+- [x] 原厂全 8 核全频在线与正常充电（独立降频/停充守护已按用户需求移除），等待 `boot_completed=1` 后拉起容器
 - [x] 拔 USB 数据线、接标准 USB-PD 扩展坞 + 千兆网卡（RTL8153B `0bda:8153`，USB 3.2 Gen 1 5 Gbps），免手操冷启动通过
 - [x] `r8152 v2.22.1-fix2` + 5V 固定供电连续 11 分钟 / **88.00 GB** 满载压测（915 Mbps TX / 1.2 Gbps 均衡双向）**零错误、零丢包、零复位、零 `WARNING`**
+- [x] `tune_net_perf()` 60 秒连续全双工满载压测：**1,765 Mbps 均速（863 RX + 902 TX，峰值 1,804 Mbps / 93.7% GbE 全双工）**、**0.0000% IRQ 漂移**、满载 ping **`5–8 ms`（均值 `6 ms`）**、0 复位/0 新 AVC
 
 ### 待通过
 
