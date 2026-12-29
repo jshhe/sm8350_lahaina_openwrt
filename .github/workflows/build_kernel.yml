@@ -88,6 +88,12 @@ jobs:
           echo 'CFLAGS_r8152.o += -Wno-error' >> kernel/msm-5.4/drivers/net/usb/Makefile
           grep -n "linux/hex.h" kernel/msm-5.4/drivers/net/usb/r8152.c || true
 
+      - name: Apply 0-KABI OPLUS_CHG PD 9V guard patch
+        run: |
+          git -C kernel/msm-5.4 apply --check "$GITHUB_WORKSPACE/patches/oplus_sm8350_disable_pd_9v.patch"
+          git -C kernel/msm-5.4 apply "$GITHUB_WORKSPACE/patches/oplus_sm8350_disable_pd_9v.patch"
+          git -C kernel/msm-5.4 diff --stat drivers/power/oplus_chg/charger_ic/oplus_sm8350.c
+
       - name: Prepare KABI-safe config (stock base + PID_NS + 2.5G)
         run: |
           export PATH="$GITHUB_WORKSPACE/toolchain/clang/bin:$GITHUB_WORKSPACE/toolchain/gcc64/bin:$GITHUB_WORKSPACE/toolchain/gcc32/bin:$PATH"

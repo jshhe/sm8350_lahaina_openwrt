@@ -1,0 +1,88 @@
+diff --git a/drivers/power/oplus_chg/charger_ic/oplus_sm8350.c b/drivers/power/oplus_chg/charger_ic/oplus_sm8350.c
+index 0921277..8411d9c 100644
+--- a/drivers/power/oplus_chg/charger_ic/oplus_sm8350.c
++++ b/drivers/power/oplus_chg/charger_ic/oplus_sm8350.c
+@@ -33,6 +33,14 @@ static bool wls_online;
+ static bool probe_done;
+ static bool pon_by_chg = false;
+ static bool disable_usb_chg;
++static bool disable_pd_9v = true;
++module_param(disable_pd_9v, bool, 0644);
++MODULE_PARM_DESC(disable_pd_9v, "Skip 9V USB-PD PDO request on non-OPLUS PD adapters (keep 5V)");
++static int pd_5v_icl_max_ma;
++module_param(pd_5v_icl_max_ma, int, 0644);
++MODULE_PARM_DESC(pd_5v_icl_max_ma, "Optional max 5V USB input current limit in mA (0=stock)");
++static bool pd_9v_failed;
++static bool pd_9v_skip_logged;
+ 
+ struct oplus_chg_chip *g_oplus_chip = NULL;
+ static int qpnp_get_prop_charger_voltage_now(void);
+@@ -1439,6 +1447,8 @@ static void handle_notification(struct battery_chg_dev *bcdev, void *data,
+ 		usb_online = false;
+ 		chip->svid_verified = false;
+ 		chip->usb_enum_status = false;
++		pd_9v_failed = false;
++		pd_9v_skip_logged = false;
+ 		if (is_usb_ocm_available(bcdev))
+ 			pst = &bcdev->ocm_list[OCM_TYPE_USB];
+ 		if (probe_done)
+@@ -1471,6 +1481,8 @@ static void handle_notification(struct battery_chg_dev *bcdev, void *data,
+ 		usb_present = false;
+ 		chip->svid_verified = false;
+ 		chip->usb_enum_status = false;
++		pd_9v_failed = false;
++		pd_9v_skip_logged = false;
+ 		if (is_usb_ocm_available(bcdev))
+ 			pst = &bcdev->ocm_list[OCM_TYPE_USB];
+ 		if (probe_done)
+@@ -1990,6 +2002,13 @@ static int oplus_chg_set_input_current(int current_ma)
+ 	pst = &bcdev->ocm_list[OCM_TYPE_USB];
+ 	prop_id = USB_INPUT_CURR_LIMIT;
+ 
++	if (pd_5v_icl_max_ma > 0 && chip->charger_volt < 7500 &&
++	    current_ma > pd_5v_icl_max_ma) {
++		chg_err("clamp 5V icl %d -> %d mA (pd_5v_icl_max_ma)\n",
++			current_ma, pd_5v_icl_max_ma);
++		current_ma = pd_5v_icl_max_ma;
++	}
++
+ 	chg_debug("usb input max current limit=%d setting %02x\n", current_ma, i);
+ 	if (chip->batt_volt > 4100) {
+ 		aicl_point = 4550;
+@@ -2056,7 +2075,8 @@ static int oplus_chg_set_input_current(int current_ma)
+ 	if (chg_vol < aicl_point) {
+ 		i = i - 1;
+ 		goto aicl_pre_step;
+-	}
++	} else if (pd_5v_icl_max_ma > 0 && current_ma <= 1200)
++		goto aicl_end;
+ 
+ 	i = 4; /* 1350 */
+ 	rc = write_property_id(bcdev, pst, prop_id, usb_icl[i] * 1000);
+@@ -3073,11 +3093,23 @@ static int oplus_chg_set_pd_config(void)
+ 		else
+ 			chg_err("set PDO 5V OK\n");
+ 	} else if (chip->batt_volt < 5000) {//alway to 9
++		if (disable_pd_9v || pd_9v_failed) {
++			if (!pd_9v_skip_logged) {
++				chg_err("skip PDO 9V (disable_pd_9v=%d, pd_9v_failed=%d)\n",
++					disable_pd_9v, pd_9v_failed);
++				pd_9v_skip_logged = true;
++			}
++			return -1;
++		}
+ 		rc = write_property_id(bcdev, pst, USB_CHG_SET_PDO, 9000);
+-		if (rc)
+-			chg_err("set PDO 9V fail, rc=%d\n", rc);
+-		else
++		if (rc) {
++			chg_err("set PDO 9V fail, rc=%d (latching 5V-only until unplug)\n", rc);
++			pd_9v_failed = true;
++			pd_9v_skip_logged = true;
++			return rc;
++		} else {
+ 			chg_err("set PDO 9V OK\n");
++		}
+ 
+ 		rc = write_property_id(bcdev, pst, USB_INPUT_CURR_LIMIT, 2000 * 1000);
+ 		if (rc) {
